@@ -168,10 +168,90 @@ Find $\gamma$ empirically (typically 0.95-0.99 for hundreds of steps) such that:
 
 This is simpler than per-chunk adjustments and handles both levels of balance automatically.
 
+---
+
+## Special Case: Continued Training (Unknown Future)
+
+What if you **didn't plan ahead**? You trained on D1 with constant LR, and now want to continue on D2 without forgetting D1.
+
+### The Scenario
+
+1. Already trained on D1 for $n_1$ steps with constant LR $\eta_1$
+2. Want to continue on D2 for $n_2$ steps
+3. Need to choose $\eta_2$ to balance D1 and D2
+
+### Key Insight
+
+With large batch sizes, **within-chunk gradients are fine** (i.i.d.). You only need to adjust LR **once at the boundary** — no decay within D2 needed.
+
+### The Formula
+
+After training on D1, we have $\theta \approx \text{mean}(D1)$.
+
+When continuing on D2 with constant LR $\eta_2$:
+
+$$\theta_{\text{final}} \approx \gamma_2^{n_2} \cdot \text{mean}(D1) + (1 - \gamma_2^{n_2}) \cdot \text{mean}(D2)$$
+
+where $\gamma_2 = 1 - \eta_2 \cdot a$.
+
+**For 50/50 balance** (equal weight to D1 and D2):
+
+$$\gamma_2^{n_2} = 0.5$$
+
+Solving for $\eta_2$:
+
+$$\boxed{\eta_2 = \frac{1 - w^{1/n_2}}{a}}$$
+
+where $w$ = desired weight on old data (0.5 for equal balance).
+
+### Example
+
+- $n_2 = 50$ steps on new dataset
+- $a = 2$ (curvature)
+- Want 50% weight on old data
+
+$$\eta_2 = \frac{1 - 0.5^{1/50}}{2} = \frac{1 - 0.9862}{2} \approx 0.0069$$
+
+This is **14x smaller** than a typical LR of 0.1!
+
+### Validation Results
+
+| Method | η₂ | θ_final | D1 retained |
+|--------|-----|---------|-------------|
+| Same LR (forget!) | 0.1 | 10.0 | 0.00 |
+| **Balanced LR** | **0.0069** | **5.0** | **0.50** |
+| Tiny LR (miss D2) | 0.001 | 0.95 | 0.90 |
+
+### Generalization to K Datasets
+
+When continuing from K-1 datasets to add dataset K:
+
+1. Let $w_{\text{old}}$ = desired total weight on all previous data
+2. Compute: $\eta_K = (1 - w_{\text{old}}^{1/n_K}) / a$
+
+For equal weighting of K datasets: $w_{\text{old}} = (K-1)/K$
+
+Example with 3 datasets (want 2/3 weight on D1+D2):
+$$\eta_3 = \frac{1 - (2/3)^{1/n_3}}{a}$$
+
+---
+
+## Summary: Two Approaches
+
+| Scenario | Approach | Formula |
+|----------|----------|---------|
+| **Know all datasets upfront** | Global decay | $\eta_t = \eta_0 \cdot \gamma^t$, find optimal $\gamma$ |
+| **Continue training later** | Reduce LR at boundary | $\eta_{\text{new}} = (1 - w^{1/n_{\text{new}}}) / a$ |
+
+Both achieve the same goal: **balanced weighting across datasets**.
+
 ## Code
 
 ```bash
 # Validate multi-dataset LR schedules
 python multi_dataset_validation.py
+
+# Continued training with boundary adjustment
+python continued_training.py
 ```
 
