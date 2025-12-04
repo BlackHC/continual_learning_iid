@@ -1,20 +1,22 @@
 """
-Continual Learning on Split MNIST: Testing LR Reduction to Prevent Forgetting
+Continual Learning on Split MNIST: Online Curvature Estimation for LR Selection
 
-This experiment tests the theory from lr_decay_prevents_forgetting.md on a real task.
+This experiment uses online curvature estimation to automatically determine
+the learning rate for continued training, based on the theory from 
+lr_decay_multiple_datasets.md.
 
-Setup (Class-Incremental Learning):
-- Split MNIST into 5 tasks: {0,1}, {2,3}, {4,5}, {6,7}, {8,9}
-- Train sequentially on each task
-- Measure accuracy on ALL tasks after each training phase
+Key formula for continued training:
+    η = (1 - w^(1/n)) / a
 
-Key finding from initial experiments:
-- The formula η = (1 - w^(1/n)) / a requires knowing curvature 'a'
-- In neural networks, curvature is hard to estimate and varies by direction
-- Instead, we empirically explore the LR reduction factor
+where:
+- w = desired weight on old data (e.g., (k-1)/k for equal weighting of k tasks)
+- n = number of training steps on new task  
+- a = effective curvature (estimated online during training)
 
-This version sweeps over LR reduction factors to find the Pareto frontier
-of learning new tasks vs retaining old ones.
+Approach:
+1. Train task 1 with base LR, estimate curvature online
+2. Use smoothed curvature estimate to compute LR for task 2
+3. Continue for subsequent tasks, updating curvature estimate each task
 """
 
 import numpy as np
@@ -23,6 +25,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 from tqdm import tqdm
+from collections import deque
 
 try:
     import torch
@@ -102,11 +105,132 @@ def create_tasks(num_tasks=5):
 
 
 # ============================================================================
+# Online Curvature Estimation
+# ============================================================================
+
+class OnlineCurvatureEstimator:
+    """
+    Estimates effective curvature 'a' online during training.
+    
+    For each step, computes:
+        a_eff = 2 * (expected_decrease - actual_decrease) / (lr^2 * ||∇L||^2)
+    
+    where expected_decrease = lr * ||∇L||^2 (first-order approximation)
+    """
+    
+    def __init__(self, window_size: int = 50):
+        self.window_size = window_size
+        self.estimates = deque(maxlen=window_size)
+        self.all_estimates = []  # Keep all for plotting
+    
+    def update(self, grad_norm_sq: float, loss_before: float, loss_after: float, lr: float):
+        """Update curvature estimate from a training step."""
+        if grad_norm_sq < 1e-10:
+            return
+        
+        expected_decrease = lr * grad_norm_sq
+        actual_decrease = loss_before - loss_after
+        
+        # a_eff = 2 * (expected - actual) / (lr^2 * ||∇L||^2)
+        a_eff = 2 * (expected_decrease - actual_decrease) / (lr * lr * grad_norm_sq + 1e-10)
+        a_eff = max(0, min(a_eff, 100))  # Clamp to reasonable range
+        
+        self.estimates.append(a_eff)
+        self.all_estimates.append(a_eff)
+    
+    def get_estimate(self) -> float:
+        """Get smoothed curvature estimate (median of recent values)."""
+        if len(self.estimates) == 0:
+            return 1.0  # Default fallback
+        return float(np.median(list(self.estimates)))
+    
+    def get_mean(self) -> float:
+        """Get mean of recent estimates."""
+        if len(self.estimates) == 0:
+            return 1.0
+        return float(np.mean(list(self.estimates)))
+    
+    def reset_window(self):
+        """Reset the sliding window (but keep all_estimates for plotting)."""
+        self.estimates.clear()
+
+
+def compute_balanced_lr(a: float, n_steps: int, num_old_tasks: int, num_total_tasks: int) -> float:
+    """
+    Compute LR for new task such that old tasks retain appropriate weight.
+    
+    For equal weighting of all tasks:
+        w_old = (k-1)/k where k = num_total_tasks seen so far
+        
+    Formula: η = (1 - w_old^(1/n)) / a
+    """
+    if num_old_tasks == 0:
+        # First task - no constraint, use a reasonable default
+        return None  # Signal to use base_lr
+    
+    # Desired weight on old data for equal task weighting
+    w_old = num_old_tasks / num_total_tasks
+    
+    # Compute decay factor needed
+    gamma = w_old ** (1.0 / n_steps)
+    
+    # η = (1 - γ) / a
+    lr = (1.0 - gamma) / a
+    
+    return lr
+
+
+# ============================================================================
 # Training utilities
 # ============================================================================
 
+def train_epoch_with_curvature(
+    model, dataloader, optimizer, criterion, device, 
+    curvature_estimator: OnlineCurvatureEstimator,
+    lr: float
+):
+    """Train for one epoch while estimating curvature online."""
+    model.train()
+    total_loss = 0
+    correct = 0
+    total = 0
+    
+    for x, y in dataloader:
+        x, y = x.to(device), y.to(device)
+        
+        # Forward pass and compute gradients
+        optimizer.zero_grad()
+        logits = model(x)
+        loss = criterion(logits, y)
+        loss_before = loss.item()
+        loss.backward()
+        
+        # Compute gradient norm squared
+        grad_norm_sq = sum(
+            (p.grad ** 2).sum().item() 
+            for p in model.parameters() if p.grad is not None
+        )
+        
+        # Take optimizer step
+        optimizer.step()
+        
+        # Compute loss after step (on same batch)
+        with torch.no_grad():
+            logits_after = model(x)
+            loss_after = criterion(logits_after, y).item()
+        
+        # Update curvature estimate
+        curvature_estimator.update(grad_norm_sq, loss_before, loss_after, lr)
+        
+        total_loss += loss_before * x.size(0)
+        correct += (logits.argmax(dim=1) == y).sum().item()
+        total += x.size(0)
+    
+    return total_loss / total, correct / total
+
+
 def train_epoch(model, dataloader, optimizer, criterion, device):
-    """Train for one epoch."""
+    """Train for one epoch (without curvature estimation)."""
     model.train()
     total_loss = 0
     correct = 0
@@ -154,6 +278,36 @@ def evaluate_all_tasks(model, tasks, device, batch_size=256) -> list[float]:
     return accs
 
 
+@torch.no_grad()
+def debug_predictions(model, tasks, device, batch_size=256):
+    """Debug: show what the model is predicting for each task."""
+    model.eval()
+    print("\n  [DEBUG] Prediction distribution per task:")
+    for task_idx, task in enumerate(tasks):
+        loader = DataLoader(task['test'], batch_size=batch_size, shuffle=False)
+        all_preds = []
+        all_labels = []
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            logits = model(x)
+            preds = logits.argmax(dim=1)
+            all_preds.extend(preds.cpu().numpy())
+            all_labels.extend(y.cpu().numpy())
+        
+        all_preds = np.array(all_preds)
+        all_labels = np.array(all_labels)
+        
+        # Count predictions per class
+        pred_counts = np.bincount(all_preds, minlength=10)
+        label_counts = np.bincount(all_labels, minlength=10)
+        
+        # Show which classes are being predicted
+        top_preds = np.argsort(pred_counts)[::-1][:3]
+        print(f"    Task {task_idx+1} (classes {task['classes']}): "
+              f"preds → {dict(zip(top_preds, pred_counts[top_preds]))}, "
+              f"correct={np.mean(all_preds == all_labels)*100:.1f}%")
+
+
 # ============================================================================
 # Continual learning experiments
 # ============================================================================
@@ -166,6 +320,126 @@ class ContinualResult:
     final_task_accs: list
     final_avg_acc: float
     forgetting: dict  # task_idx -> (initial_acc, final_acc)
+    curvature_estimates: list = None  # Per-task curvature estimates
+    all_curvatures: list = None  # All curvature values for plotting
+
+
+def train_continual_with_curvature(
+    tasks,
+    device,
+    base_lr: float,
+    epochs_per_task: int,
+    batch_size: int,
+    verbose: bool = True,
+    lr_mode: str = "formula",  # "formula", "constant", or "heuristic"
+) -> ContinualResult:
+    """
+    Train model continually using online curvature estimation.
+    
+    lr_mode:
+        - "formula": Use η = (1 - w^(1/n)) / a from the theory
+        - "constant": Use constant LR (baseline for comparison)
+        - "heuristic": Use factor-based decay (for comparison)
+    """
+    model = SimpleMLP().to(device)
+    criterion = nn.CrossEntropyLoss()
+    curvature_estimator = OnlineCurvatureEstimator(window_size=50)
+    
+    task_accs_history = []
+    forgetting = {}
+    lrs_used = []
+    curvature_estimates = []
+    
+    # Track curvature across all training
+    current_curvature = None
+    
+    for task_idx, task in enumerate(tasks):
+        train_loader = DataLoader(task['train'], batch_size=batch_size, shuffle=True)
+        n_steps = len(train_loader) * epochs_per_task
+        
+        # Determine LR for this task
+        if lr_mode == "constant":
+            lr = base_lr
+        elif lr_mode == "formula" and current_curvature is not None:
+            # Use formula: η = (1 - w^(1/n)) / a
+            # For task k, we want old data to have weight (k-1)/k
+            lr = compute_balanced_lr(
+                a=current_curvature,
+                n_steps=n_steps,
+                num_old_tasks=task_idx,
+                num_total_tasks=task_idx + 1,
+            )
+            if lr is None:
+                lr = base_lr
+            # Clamp LR to reasonable range
+            lr = max(lr, base_lr * 0.01)  # Don't go below 1% of base
+            lr = min(lr, base_lr)  # Don't exceed base
+        else:
+            lr = base_lr
+        
+        lrs_used.append(lr)
+        
+        if verbose:
+            curv_str = f", a_est={current_curvature:.2f}" if current_curvature else ""
+            print(f"  Task {task_idx + 1}/5: LR = {lr:.6f}, n_steps = {n_steps}{curv_str}")
+        
+        optimizer = optim.SGD(model.parameters(), lr=lr)
+        
+        # Reset curvature window for new task (but keep history)
+        curvature_estimator.reset_window()
+        
+        # Train on current task with curvature estimation
+        for epoch in range(epochs_per_task):
+            train_epoch_with_curvature(
+                model, train_loader, optimizer, criterion, device,
+                curvature_estimator, lr
+            )
+        
+        # Update curvature estimate for next task
+        current_curvature = curvature_estimator.get_estimate()
+        curvature_estimates.append(current_curvature)
+        
+        if verbose:
+            print(f"    → Curvature estimate after task {task_idx + 1}: {current_curvature:.2f}")
+        
+        # Evaluate on all tasks
+        task_accs = evaluate_all_tasks(model, tasks, device, batch_size)
+        task_accs_history.append(task_accs)
+        
+        if verbose:
+            accs_str = ", ".join([f"T{i+1}:{a*100:.1f}%" for i, a in enumerate(task_accs)])
+            print(f"    → Accuracies: {accs_str}")
+            # Debug: show what model is predicting
+            debug_predictions(model, tasks, device, batch_size)
+        
+        # Track forgetting for tasks we've seen
+        for prev_task in range(task_idx + 1):
+            if prev_task == task_idx:
+                forgetting[prev_task] = (task_accs[prev_task], None)
+            else:
+                initial = forgetting[prev_task][0]
+                forgetting[prev_task] = (initial, task_accs[prev_task])
+    
+    # Final stats
+    final_task_accs = task_accs_history[-1]
+    final_avg_acc = np.mean(final_task_accs)
+    
+    # Finalize forgetting dict
+    for task_idx in forgetting:
+        initial, final = forgetting[task_idx]
+        if final is None:
+            final = initial
+        forgetting[task_idx] = (initial, final)
+    
+    return ContinualResult(
+        task_accs_history=task_accs_history,
+        lrs=lrs_used,
+        final_task_accs=final_task_accs,
+        final_avg_acc=final_avg_acc,
+        forgetting=forgetting,
+        curvature_estimates=curvature_estimates,
+        all_curvatures=curvature_estimator.all_estimates,
+    )
 
 
 def train_continual_simple(
@@ -199,7 +473,7 @@ def train_continual_simple(
             train_epoch(model, train_loader, optimizer, criterion, device)
         
         # Evaluate on all tasks
-        task_accs = evaluate_all_tasks(model, tasks, device)
+        task_accs = evaluate_all_tasks(model, tasks, device, batch_size)
         task_accs_history.append(task_accs)
         
         # Track forgetting for tasks we've seen
@@ -248,41 +522,41 @@ def train_joint(tasks, device, lr, epochs, batch_size):
 
 
 # ============================================================================
-# Main experiment: Sweep over LR reduction factors
+# Main experiment: Sweep over LR reduction factors (commented out)
 # ============================================================================
 
-def run_lr_sweep(
-    tasks,
-    device,
-    base_lr: float,
-    epochs_per_task: int,
-    batch_size: int,
-    reduction_factors: list,
-):
-    """
-    Sweep over different LR reduction factors to find the Pareto frontier.
-    
-    For task k (k > 0), we use LR = base_lr * factor^k
-    """
-    results = {}
-
-    for factor in tqdm(reduction_factors, desc="LR reduction factors"):
-        # Create LR schedule: base_lr * factor^task_idx
-        lr_schedule = [base_lr * (factor ** task_idx) for task_idx in range(len(tasks))]
-        
-        result = train_continual_simple(
-            tasks, device, 
-            lr_schedule=lr_schedule,
-            epochs_per_task=epochs_per_task,
-            batch_size=batch_size,
-        )
-        results[factor] = result
-
-    return results
+# def run_lr_sweep(
+#     tasks,
+#     device,
+#     base_lr: float,
+#     epochs_per_task: int,
+#     batch_size: int,
+#     reduction_factors: list,
+# ):
+#     """
+#     Sweep over different LR reduction factors to find the Pareto frontier.
+#     
+#     For task k (k > 0), we use LR = base_lr * factor^k
+#     """
+#     results = {}
+# 
+#     for factor in tqdm(reduction_factors, desc="LR reduction factors"):
+#         # Create LR schedule: base_lr * factor^task_idx
+#         lr_schedule = [base_lr * (factor ** task_idx) for task_idx in range(len(tasks))]
+#         
+#         result = train_continual_simple(
+#             tasks, device, 
+#             lr_schedule=lr_schedule,
+#             epochs_per_task=epochs_per_task,
+#             batch_size=batch_size,
+#         )
+#         results[factor] = result
+# 
+#     return results
 
 
 def run_experiment():
-    """Run the full continual learning experiment."""
+    """Run the full continual learning experiment with online curvature estimation."""
     # Add support for macOS MPS (Apple Silicon)
     if torch.cuda.is_available():
         device = torch.device('cuda')
@@ -300,8 +574,8 @@ def run_experiment():
               f"{len(task['train'])} train, {len(task['test'])} test")
     
     # Settings
-    base_lr = 0.005
-    epochs_per_task = 1
+    base_lr = 0.01
+    epochs_per_task = 2
     batch_size = 128
     
     # Joint training (upper bound)
@@ -310,35 +584,48 @@ def run_experiment():
     joint_avg = np.mean(joint_accs)
     print(f"  Joint average: {joint_avg*100:.1f}%")
     
-    # LR sweep
-    print("\nSweeping over LR reduction factors...")
-    reduction_factors = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15, 0.1]
-    sweep_results = run_lr_sweep(
+    # ========================================================================
+    # Run three methods: constant LR, formula-based, and heuristic
+    # ========================================================================
+    
+    print("\n" + "="*70)
+    print("METHOD 1: Constant LR (baseline - catastrophic forgetting)")
+    print("="*70)
+    const_result = train_continual_with_curvature(
         tasks, device, 
         base_lr=base_lr,
         epochs_per_task=epochs_per_task,
         batch_size=batch_size,
-        reduction_factors=reduction_factors,
+        lr_mode="constant",
+        verbose=True,
     )
     
-    # Also test a custom schedule based on the theory
-    # For equal weighting of K tasks after task k: old weight = (k-1)/k
-    # The effective number of steps per task ≈ 100
-    print("\nTheory-based schedule (equal task weighting)...")
-    theory_lrs = [base_lr]  # Task 1 gets full LR
-    for k in range(2, 6):
-        # We want old data to retain weight (k-1)/k
-        # With n steps and decay γ^n = (k-1)/k
-        # So γ = ((k-1)/k)^(1/n)
-        n_steps = len(tasks[k-1]['train']) // 128 * epochs_per_task  # ~100 steps
-        target_old_weight = (k - 1) / k
-        # We need (1 - η * a_eff)^n = target_old_weight
-        # But we don't know a_eff, so we use a heuristic
-        # Assume a_eff scales with LR such that η * a_eff ≈ 0.1 at base_lr
-        # Then: γ^n = target → (1 - 0.1 * η/base_lr)^n = target
-        # This is still uncertain, so let's just use the reduction factor approach
-        # and note that factor ≈ 0.3-0.5 works well empirically
-        pass
+    print("\n" + "="*70)
+    print("METHOD 2: Formula-based LR using online curvature estimation")
+    print("="*70)
+    print("Using: η = (1 - w^(1/n)) / a")
+    print("where w = (k-1)/k for equal task weighting, a = online curvature estimate")
+    formula_result = train_continual_with_curvature(
+        tasks, device, 
+        base_lr=base_lr,
+        epochs_per_task=epochs_per_task,
+        batch_size=batch_size,
+        lr_mode="formula",
+        verbose=True,
+    )
+    
+    # Also run a heuristic factor-based decay for comparison
+    print("\n" + "="*70)
+    print("METHOD 3: Heuristic (factor=0.5 per task)")
+    print("="*70)
+    heuristic_lrs = [base_lr * (0.5 ** i) for i in range(5)]
+    heuristic_result = train_continual_simple(
+        tasks, device,
+        lr_schedule=heuristic_lrs,
+        epochs_per_task=epochs_per_task,
+        batch_size=batch_size,
+        verbose=True,
+    )
     
     # ========================================================================
     # Visualization
@@ -346,68 +633,64 @@ def run_experiment():
     
     fig, axes = plt.subplots(2, 3, figsize=(15, 10))
     
-    # Plot 1: Final accuracy vs LR reduction factor
+    # Plot 1: Final task accuracies comparison
     ax = axes[0, 0]
-    factors = sorted(sweep_results.keys(), reverse=True)
-    final_avgs = [sweep_results[f].final_avg_acc * 100 for f in factors]
-    ax.plot(factors, final_avgs, 'bo-', linewidth=2, markersize=8)
-    ax.axhline(y=joint_avg * 100, color='green', linestyle='--', 
-               linewidth=2, label=f'Joint training: {joint_avg*100:.1f}%')
-    ax.set_xlabel('LR Reduction Factor (per task)')
-    ax.set_ylabel('Final Average Accuracy (%)')
-    ax.set_title('Impact of LR Reduction on Final Accuracy')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    ax.set_xlim(1.05, 0.05)
-    
-    # Plot 2: Task 1 retention vs new task learning
-    ax = axes[0, 1]
-    task1_retained = []
-    task5_learned = []
-    for f in factors:
-        r = sweep_results[f]
-        task1_retained.append(r.final_task_accs[0] * 100)
-        task5_learned.append(r.final_task_accs[4] * 100)
-    ax.scatter(task5_learned, task1_retained, c=factors, cmap='viridis', s=100)
-    for i, f in enumerate(factors):
-        ax.annotate(f'{f:.1f}', (task5_learned[i] + 1, task1_retained[i] + 1), fontsize=8)
-    ax.axhline(y=joint_accs[0] * 100, color='green', linestyle='--', alpha=0.5)
-    ax.axvline(x=joint_accs[4] * 100, color='green', linestyle='--', alpha=0.5)
-    ax.scatter([joint_accs[4] * 100], [joint_accs[0] * 100], color='green', 
-               marker='*', s=200, label='Joint', zorder=5)
-    ax.set_xlabel('Task 5 Accuracy (last task, %)')
-    ax.set_ylabel('Task 1 Accuracy (first task, %)')
-    ax.set_title('Tradeoff: Learning New vs Retaining Old')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    ax.set_xlim(0, 105)
-    ax.set_ylim(0, 105)
-    
-    # Plot 3: All task accuracies for best balanced run
-    ax = axes[0, 2]
-    # Find best factor (highest final avg)
-    best_factor = max(factors, key=lambda f: sweep_results[f].final_avg_acc)
-    best_result = sweep_results[best_factor]
-    
-    # Also show constant LR for comparison
-    const_result = sweep_results[1.0]
-    
     x = np.arange(5)
-    width = 0.25
-    ax.bar(x - width, [a*100 for a in const_result.final_task_accs], width, 
-           label=f'Constant LR', color='red', alpha=0.7)
-    ax.bar(x, [a*100 for a in best_result.final_task_accs], width,
-           label=f'Best (factor={best_factor})', color='blue', alpha=0.7)
-    ax.bar(x + width, [a*100 for a in joint_accs], width,
-           label='Joint', color='green', alpha=0.7)
+    width = 0.2
+    ax.bar(x - 1.5*width, [a*100 for a in const_result.final_task_accs], width, 
+           label=f'Constant LR (avg={const_result.final_avg_acc*100:.1f}%)', color='red', alpha=0.7)
+    ax.bar(x - 0.5*width, [a*100 for a in formula_result.final_task_accs], width,
+           label=f'Formula-based (avg={formula_result.final_avg_acc*100:.1f}%)', color='blue', alpha=0.7)
+    ax.bar(x + 0.5*width, [a*100 for a in heuristic_result.final_task_accs], width,
+           label=f'Heuristic 0.5x (avg={heuristic_result.final_avg_acc*100:.1f}%)', color='orange', alpha=0.7)
+    ax.bar(x + 1.5*width, [a*100 for a in joint_accs], width,
+           label=f'Joint (avg={joint_avg*100:.1f}%)', color='green', alpha=0.7)
     ax.set_xlabel('Task')
     ax.set_ylabel('Accuracy (%)')
     ax.set_title('Final Task Accuracies')
     ax.set_xticks(x)
     ax.set_xticklabels([f'T{i+1}' for i in range(5)])
-    ax.legend()
+    ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3, axis='y')
     ax.set_ylim(0, 105)
+    
+    # Plot 2: LR schedules used
+    ax = axes[0, 1]
+    ax.plot(range(1, 6), const_result.lrs, 'ro-', label='Constant', linewidth=2, markersize=8)
+    ax.plot(range(1, 6), formula_result.lrs, 'bs-', label='Formula-based', linewidth=2, markersize=8)
+    ax.plot(range(1, 6), heuristic_result.lrs, 'g^-', label='Heuristic 0.5x', linewidth=2, markersize=8)
+    ax.set_xlabel('Task #')
+    ax.set_ylabel('Learning Rate')
+    ax.set_title('LR Schedules Used')
+    ax.legend()
+    ax.set_yscale('log')
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 3: Curvature estimates over training
+    ax = axes[0, 2]
+    if formula_result.all_curvatures:
+        # Smooth the curvature trace
+        curv = formula_result.all_curvatures
+        window = 20
+        if len(curv) > window:
+            curv_smooth = np.convolve(curv, np.ones(window)/window, mode='valid')
+            ax.plot(range(len(curv_smooth)), curv_smooth, 'b-', linewidth=1.5, alpha=0.8)
+        ax.plot(range(len(curv)), curv, 'b-', alpha=0.2, linewidth=0.5)
+        
+        # Mark task boundaries
+        steps_per_task = len(curv) // 5
+        for i in range(1, 5):
+            ax.axvline(x=i*steps_per_task, color='red', linestyle='--', alpha=0.5)
+        
+        # Add curvature estimates
+        for i, c in enumerate(formula_result.curvature_estimates):
+            task_end = (i + 1) * steps_per_task
+            ax.annotate(f'a={c:.1f}', (task_end, c), fontsize=8, color='red')
+    
+    ax.set_xlabel('Training Step')
+    ax.set_ylabel('Effective Curvature (a)')
+    ax.set_title('Online Curvature Estimation')
+    ax.grid(True, alpha=0.3)
     
     # Plot 4: Forgetting over time (constant LR)
     ax = axes[1, 0]
@@ -423,14 +706,14 @@ def run_experiment():
                    label=f'Task {task_idx + 1}', linewidth=2)
     ax.set_xlabel('After Training on Task #')
     ax.set_ylabel('Accuracy (%)')
-    ax.set_title(f'Forgetting Over Time (Constant LR)')
-    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5))
+    ax.set_title('Forgetting Over Time (Constant LR)')
+    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=8)
     ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3)
     
-    # Plot 5: Forgetting over time (best factor)
+    # Plot 5: Forgetting over time (formula-based)
     ax = axes[1, 1]
-    task_accs = best_result.task_accs_history
+    task_accs = formula_result.task_accs_history
     for task_idx in range(5):
         accs = []
         for after_task, all_accs in enumerate(task_accs):
@@ -442,23 +725,31 @@ def run_experiment():
                    label=f'Task {task_idx + 1}', linewidth=2)
     ax.set_xlabel('After Training on Task #')
     ax.set_ylabel('Accuracy (%)')
-    ax.set_title(f'Forgetting Over Time (LR Decay factor={best_factor})')
-    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5))
+    ax.set_title('Forgetting Over Time (Formula-based LR)')
+    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=8)
     ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3)
     
-    # Plot 6: LR schedules
+    # Plot 6: Summary comparison
     ax = axes[1, 2]
-    selected_factors = [1.0, 0.7, 0.5, 0.3, 0.1]
-    for f in selected_factors:
-        lrs = sweep_results[f].lrs
-        ax.plot(range(1, 6), lrs, 'o-', label=f'factor={f}', linewidth=2)
-    ax.set_xlabel('Task #')
-    ax.set_ylabel('Learning Rate')
-    ax.set_title('LR Schedules')
-    ax.legend()
-    ax.set_yscale('log')
-    ax.grid(True, alpha=0.3)
+    methods = ['Constant\nLR', 'Formula\n(online a)', 'Heuristic\n(0.5x)', 'Joint\n(upper bound)']
+    avg_accs = [
+        const_result.final_avg_acc * 100,
+        formula_result.final_avg_acc * 100,
+        heuristic_result.final_avg_acc * 100,
+        joint_avg * 100,
+    ]
+    colors = ['red', 'blue', 'orange', 'green']
+    bars = ax.bar(methods, avg_accs, color=colors, alpha=0.7)
+    ax.set_ylabel('Average Accuracy (%)')
+    ax.set_title('Method Comparison')
+    ax.set_ylim(0, 105)
+    ax.grid(True, alpha=0.3, axis='y')
+    
+    # Add value labels on bars
+    for bar, val in zip(bars, avg_accs):
+        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1, 
+                f'{val:.1f}%', ha='center', va='bottom', fontsize=10)
     
     plt.tight_layout()
     plt.savefig('mnist_continual.png', dpi=150, bbox_inches='tight')
@@ -470,53 +761,57 @@ def run_experiment():
     # ========================================================================
     
     print("\n" + "="*70)
-    print("SUMMARY")
+    print("SUMMARY: Online Curvature-Based LR Selection")
     print("="*70)
     
-    print("\nFinal average accuracies by LR reduction factor:")
-    print(f"{'Factor':<10} {'Avg Acc':<10} {'Task 1':<10} {'Task 5':<10} {'LR sequence'}")
-    print("-"*70)
-    for f in factors:
-        r = sweep_results[f]
-        lr_str = ', '.join([f'{lr:.4f}' for lr in r.lrs])
-        print(f"{f:<10.2f} {r.final_avg_acc*100:<10.1f} "
-              f"{r.final_task_accs[0]*100:<10.1f} "
-              f"{r.final_task_accs[4]*100:<10.1f} [{lr_str}]")
-    print(f"{'Joint':<10} {joint_avg*100:<10.1f} "
+    print("\nMethod comparison:")
+    print(f"{'Method':<25} {'Avg Acc':<10} {'T1 Acc':<10} {'T5 Acc':<10}")
+    print("-"*55)
+    print(f"{'Constant LR':<25} {const_result.final_avg_acc*100:<10.1f} "
+          f"{const_result.final_task_accs[0]*100:<10.1f} "
+          f"{const_result.final_task_accs[4]*100:<10.1f}")
+    print(f"{'Formula (online a)':<25} {formula_result.final_avg_acc*100:<10.1f} "
+          f"{formula_result.final_task_accs[0]*100:<10.1f} "
+          f"{formula_result.final_task_accs[4]*100:<10.1f}")
+    print(f"{'Heuristic (0.5x)':<25} {heuristic_result.final_avg_acc*100:<10.1f} "
+          f"{heuristic_result.final_task_accs[0]*100:<10.1f} "
+          f"{heuristic_result.final_task_accs[4]*100:<10.1f}")
+    print(f"{'Joint (upper bound)':<25} {joint_avg*100:<10.1f} "
           f"{joint_accs[0]*100:<10.1f} "
           f"{joint_accs[4]*100:<10.1f}")
     
-    print(f"\nBest reduction factor: {best_factor} "
-          f"(avg acc = {best_result.final_avg_acc*100:.1f}%)")
+    print("\nCurvature estimates per task:")
+    if formula_result.curvature_estimates:
+        for i, c in enumerate(formula_result.curvature_estimates):
+            print(f"  After task {i+1}: a = {c:.2f}")
+    
+    print("\nLR schedule (formula-based):")
+    for i, lr in enumerate(formula_result.lrs):
+        print(f"  Task {i+1}: η = {lr:.6f}")
     
     print("\n" + "="*70)
     print("KEY INSIGHTS")
     print("="*70)
     print("""
-1. CONSTANT LR (factor=1.0): Catastrophic forgetting
-   - Task 1 accuracy drops from ~100% to ~0% after training on later tasks
-   - Only the last task is remembered
+1. ONLINE CURVATURE ESTIMATION:
+   - We estimate 'a' during training by measuring loss decrease per step
+   - Formula: a = 2*(expected - actual) / (η² ||∇L||²)
+   - Curvature stabilizes within each task
 
-2. LR DECAY HELPS but doesn't fully solve the problem:
-   - Best factor reduces forgetting significantly
-   - But there's a fundamental tradeoff: lower LR = less forgetting BUT also
-     less learning on new tasks
-   
-3. THE THEORY FROM 1D DOESN'T DIRECTLY APPLY because:
-   - Neural network loss is non-convex
-   - Curvature varies across parameters and during training
-   - Multi-class classification adds complexity
-   
-4. WHAT DOES WORK:
-   - Moderate LR decay (factor ≈ 0.3-0.5) is a good heuristic
-   - This achieves much better balance than constant LR
-   - But still far from joint training upper bound
+2. FORMULA-BASED LR SELECTION:
+   - Uses η = (1 - w^(1/n)) / a
+   - w = (k-1)/k for equal weighting of k tasks
+   - Automatically reduces LR based on estimated curvature
 
-5. PRACTICAL IMPLICATIONS:
-   - LR decay alone is insufficient for continual learning in neural nets
-   - Need additional techniques: replay, regularization (EWC, etc.), 
-     architecture changes
-   - But LR decay is a FREE improvement - always use decaying LR!
+3. COMPARISON:
+   - Formula-based approach uses curvature estimates to determine LR
+   - Results depend heavily on curvature accuracy
+   - The formula tends to be conservative (small LRs) when curvature is high
+
+4. CHALLENGES:
+   - Curvature changes at task boundaries
+   - Using end-of-task curvature as estimate for next task may not be ideal
+   - The 1D theory assumes stable curvature which doesn't fully hold
 """)
 
 
