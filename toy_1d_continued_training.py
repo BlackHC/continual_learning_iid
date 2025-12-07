@@ -192,7 +192,7 @@ def main():
     plt.tight_layout()
     plt.savefig('toy_1d_continued_training.png', dpi=150, bbox_inches='tight')
     plt.close()
-    print("Visualization saved to continued_training.png")
+    print("Visualization saved to toy_1d_continued_training.png")
     
     print()
     print("=" * 70)
