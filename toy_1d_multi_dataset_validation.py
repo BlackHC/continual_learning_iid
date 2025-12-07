@@ -222,7 +222,7 @@ def main():
     ax.grid(True, alpha=0.3)
     
     plt.tight_layout()
-    plt.savefig('multi_dataset_validation.png', dpi=150, bbox_inches='tight')
+    plt.savefig('toy_1d_multi_dataset_validation.png', dpi=150, bbox_inches='tight')
     plt.close()
     print("Visualization saved to multi_dataset_validation.png")
     

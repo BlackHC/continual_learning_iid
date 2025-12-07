@@ -190,7 +190,7 @@ def main():
             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
     
     plt.tight_layout()
-    plt.savefig('continued_training.png', dpi=150, bbox_inches='tight')
+    plt.savefig('toy_1d_continued_training.png', dpi=150, bbox_inches='tight')
     plt.close()
     print("Visualization saved to continued_training.png")
     
