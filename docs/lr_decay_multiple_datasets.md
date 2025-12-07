@@ -245,6 +245,72 @@ $$\eta_3 = \frac{1 - (2/3)^{1/n_3}}{a}$$
 
 Both achieve the same goal: **balanced weighting across datasets**.
 
+---
+
+## Does Chunk-Only Adjustment Compress the Scale?
+
+A natural question: does adjusting LR only at chunk boundaries give a more "compressed" range of adjustments compared to global decay?
+
+**Answer: No.** The scaling relationship is fundamentally the same.
+
+### Why the Scale is Identical
+
+With constant LR within chunks:
+- Within chunk k, the weight ratio between first and last sample is $γ^{n_k}$
+- Between chunks, to balance total weights, you need to boost earlier chunks by ~$γ^{remaining steps}$
+
+With global decay:
+- The weight ratio over n steps is also $γ^n$
+
+**The $γ^n$ relationship is unavoidable.** Whether you decay at every step or adjust at boundaries, the magnitude of compensation follows the same geometric progression.
+
+### What Chunk-Only Actually Provides
+
+It doesn't compress the scale—it **discretizes** it:
+- Recency bias is concentrated within chunks (acceptable if i.i.d.)
+- Compensation happens once per boundary instead of continuously
+
+The total range of weights from earliest to latest sample remains similar.
+
+---
+
+## Practical Advantage: Curvature Estimation in Non-Linear Cases
+
+While mathematically equivalent in the linear case, **chunk-wise adjustment has a genuine advantage for non-linear problems**.
+
+### The Problem with Step-Wise in Non-Linear Settings
+
+In non-linear models:
+1. **Curvature varies with $θ$** — the Hessian $H(θ)$ changes as parameters move
+2. **Step-wise estimation is noisy** — one gradient per step gives limited signal
+3. **Adaptive methods introduce lag** — running averages may not track curvature changes well
+
+### Why Chunks Help
+
+The chunk structure provides a **natural estimation window**:
+
+1. **More data for estimation**: $n$ i.i.d. samples per chunk → variance reduces by $\sqrt{n}$
+2. **Stable curvature estimates**: Can measure gradient variance, loss curvature, etc. across the chunk
+3. **Clear commit points**: Estimate on chunk k, adjust for chunk k+1
+
+This is related to why:
+- **Adam** accumulates gradient statistics over many steps
+- **Learning rate warmup** gives time to estimate curvature before aggressive updates
+- **Per-layer learning rates** are tuned empirically based on observed behavior
+
+### Practical Algorithm
+
+```
+for each chunk k:
+    1. Train on chunk k with current LR $η_k$
+    2. Estimate local curvature $a_k$ from chunk statistics
+    3. Compute $η_{k+1}$ to balance weights given estimated $a_k$
+```
+
+**Bottom line**: In the linear case, global decay is cleaner. In the non-linear case, chunk-wise adjustment offers practical benefits for curvature estimation that may outweigh the simplicity of global decay.
+
+---
+
 ## Code
 
 ```bash

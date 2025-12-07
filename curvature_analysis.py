@@ -251,12 +251,15 @@ def estimate_effective_curvature(
     Estimate effective curvature 'a' by measuring loss change per gradient step.
     
     For a quadratic loss L(θ) = (a/2)(θ - θ*)², one gradient step gives:
-        ΔL = L(θ - η∇L) - L(θ) ≈ -η||∇L||² + (η²a/2)||∇L||²
+        L_new - L ≈ -η||∇L||² + (η²a/2)||∇L||²,
+    using a second-order Taylor expansion around θ.
     
-    At small η: ΔL ≈ -η||∇L||²
-    
-    So: a_eff ≈ ||∇L||² / (L(θ) - L(θ - η∇L)) * η (when ΔL is negative)
-    
+    Let ΔL_decrease = L - L_new (positive value). Then:
+        ΔL_decrease ≈ η||∇L||² - (η²a/2)||∇L||²
+
+    Solving for a:
+        a_eff ≈ 2(η||∇L||² - ΔL_decrease) / (η²||∇L||²)
+
     This gives us the effective curvature that determines forgetting rate.
     """
     model.eval()

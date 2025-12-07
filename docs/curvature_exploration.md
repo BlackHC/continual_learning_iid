@@ -182,13 +182,57 @@ Compare to typical training LR of 0.01 → need **~17x reduction**.
 - `curvature_continual.png` - Visualization of curvature across task boundaries
 - `curvature_online.png` - Online estimation results
 
+## Per-Parameter Curvature Analysis
+
+We extended the analysis to track per-parameter (diagonal Hessian) curvature.
+
+### Key Finding: Layer-wise Curvature Hierarchy
+
+From `per_param_curvature.py`:
+
+| Layer | Mean Curvature | Retention Factor (γ) |
+|-------|---------------|---------------------|
+| First layer (net.0) | ~3.0 | 10⁻⁸ |
+| Middle layer (net.2) | ~2.0 | 10⁻² |
+| Output layer (net.4) | ~0.8 | 10⁻³ |
+
+**Surprising result**: The **first layer forgets fastest** (highest curvature), not the output layer!
+
+### Reconciling with Task Forgetting Observations
+
+Earlier we observed that hidden representations retain task knowledge while the output layer gets overwritten. How to reconcile?
+
+1. **Curvature determines decay rate** of perturbations (W_{t→T} kernel)
+2. **Gradient magnitude determines update size** per step
+3. The output layer receives DIRECT gradients from new task loss
+4. Earlier layers receive ATTENUATED gradients (chain rule)
+
+So: First layer forgets "random noise" fast, but also receives smaller task-specific updates. Output layer forgets slower but receives stronger task-specific updates → net effect is output layer changes more during task switches.
+
+### Per-Parameter LR Adjustment
+
+The theory suggests using per-parameter LR to equalize retention:
+
+```python
+η_i = (1 - γ_target^(1/n)) / h_i
+```
+
+where:
+- `γ_target` = desired retention (e.g., 0.5)
+- `n` = number of steps
+- `h_i` = curvature for parameter i
+
+This would give LOWER LR to high-curvature parameters (protect from forgetting) and HIGHER LR to low-curvature parameters (allow learning).
+
 ## Future Directions
 
 1. **Adaptive LR from online curvature**: Use the running estimate of `a` to dynamically adjust LR during continued training.
 
 2. **Task-specific curvature**: Track and store per-task curvature estimates for better task boundary handling.
 
-3. **Layer-wise curvature**: The global curvature may hide important layer-wise differences. Earlier layers might have more stable curvature.
+3. **Per-parameter LR optimization**: Apply the per-parameter formula to equalize retention across layers.
 
 4. **Larger models**: Test whether these findings scale to transformers and other modern architectures.
+
+5. **Connection to EWC**: The Fisher Information (used in EWC) is related to curvature. Our online estimates might provide a cheaper alternative.
 
