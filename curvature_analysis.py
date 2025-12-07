@@ -530,9 +530,9 @@ def run_single_task_curvature_analysis():
     ax.grid(True, alpha=0.3)
     
     plt.tight_layout()
-    plt.savefig('curvature_single_task.png', dpi=150, bbox_inches='tight')
+    plt.savefig('curvature_analysis_single_task.png', dpi=150, bbox_inches='tight')
     plt.close()
-    print("\nSaved: curvature_single_task.png")
+    print("\nSaved: curvature_analysis_single_task.png")
     
     # Print summary statistics
     print("\n" + "="*60)
@@ -710,9 +710,9 @@ def run_continual_curvature_analysis():
     ax.grid(True, alpha=0.3)
     
     plt.tight_layout()
-    plt.savefig('curvature_continual.png', dpi=150, bbox_inches='tight')
+    plt.savefig('curvature_analysis_continual.png', dpi=150, bbox_inches='tight')
     plt.close()
-    print("\nSaved: curvature_continual.png")
+    print("\nSaved: curvature_analysis_continual.png")
     
     # Summary by task
     print("\n" + "="*60)
