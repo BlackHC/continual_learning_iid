@@ -118,11 +118,12 @@ def train_with_online_curvature(
             delta_loss = loss_before_val - loss_after
             
             # === Step 5: Compute effective curvature ===
-            # Expected decrease (if quadratic): ΔL ≈ η * ||∇L||² * (1 - η*a/2)
-            # For small η*a: ΔL ≈ η * ||∇L||²
-            # Actual: ΔL = loss_before - loss_after
-            # Difference due to curvature: expected - actual = η²*a*||∇L||²/2
-            # So: a = 2 * (expected - actual) / (η² * ||∇L||²)
+            # Loss change for quadratic: ΔL_actual ≈ η||∇L||² - (η²a/2)||∇L||²
+            # Linear prediction (a=0):   ΔL_pred   = η||∇L||²
+            #
+            # Difference: ΔL_pred - ΔL_actual ≈ (η²a/2)||∇L||²
+            #
+            # So: a ≈ 2 * (ΔL_pred - ΔL_actual) / (η² * ||∇L||²)
             
             expected_decrease = lr * grad_norm_sq
             
