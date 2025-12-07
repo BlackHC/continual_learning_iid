@@ -481,9 +481,9 @@ def test_stationary_fitting():
         ax.grid(True, alpha=0.3)
     
     plt.tight_layout()
-    plt.savefig('stationary_fit_test.png', dpi=150, bbox_inches='tight')
+    plt.savefig('polynomial_sgd_stationary_fit_test.png', dpi=150, bbox_inches='tight')
     plt.close()
-    print(f"\nVisualization saved to stationary_fit_test.png")
+    print(f"\nVisualization saved to polynomial_sgd_stationary_fit_test.png")
     
     # Check if fits are good enough
     print("\n" + "-" * 60)
