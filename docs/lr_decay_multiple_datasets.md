@@ -247,6 +247,87 @@ Both achieve the same goal: **balanced weighting across datasets**.
 
 ---
 
+## Extension to Nonlinear Losses: Logistic Regression
+
+The formula $\eta = (1 - w^{1/n}) / a$ assumes **constant curvature** $a$ throughout training. What happens when curvature varies—as it does in logistic regression?
+
+### The Problem
+
+For logistic regression with binary classification:
+- Model: $p = \sigma(\theta) = 1/(1 + e^{-\theta})$
+- Loss: cross-entropy $L = -y \log p - (1-y) \log(1-p)$
+- Gradient: $\nabla L = p - y$
+- **Hessian (curvature): $H = p(1-p)$** — varies with $\theta$!
+
+The curvature is:
+- **Maximum** at $\theta = 0$ (where $p = 0.5$): $H = 0.25$
+- **Near zero** as $p \to 0$ or $p \to 1$: $H \to 0$
+
+### Why the Linear Approximation Fails
+
+After training on D1 (all $y=0$), the model has $\theta \approx -4$, so $p \approx 0.02$.
+
+At this point, the curvature is only $H = 0.02 \times 0.98 \approx 0.02$—**not** the maximum of 0.25!
+
+Using the linear formula with $a = 0.25$ (max curvature):
+$$\eta_{\text{linear}} = \frac{1 - 0.5^{1/100}}{0.25} \approx 0.028$$
+
+This gives $p_{\text{final}} \approx 0.21$—far from the target of $p = 0.5$.
+
+### Exact Solution via Gradient Flow Integration
+
+For training on $y=1$, the gradient update is:
+$$\frac{d\theta}{dt} = \eta \cdot (1 - \sigma(\theta)) = \frac{\eta}{1 + e^\theta}$$
+
+This is separable! Integrating both sides:
+$$\int (1 + e^\theta) d\theta = \eta t + C$$
+$$\theta + e^\theta = \eta t + C$$
+
+Define the **logistic potential** $f(\theta) = \theta + e^\theta$. Then:
+$$f(\theta_{\text{final}}) = f(\theta_{\text{start}}) + \eta \cdot n$$
+
+**Solving for η to reach $\theta_{\text{target}} = 0$:**
+$$\boxed{\eta = \frac{f(0) - f(\theta_{\text{start}})}{n} = \frac{1 - \theta_{\text{start}} - e^{\theta_{\text{start}}}}{n}}$$
+
+### Validation
+
+With $\theta_{\text{start}} = -3.87$ (after D1 training) and $n = 100$ steps:
+
+| Method | η | θ_final | p_final |
+|--------|---|---------|---------|
+| Same LR (forgetting) | 0.50 | 3.77 | 0.98 |
+| Linear approx (a=0.25) | 0.028 | -1.34 | 0.21 |
+| **Exact formula** | **0.0485** | **0.01** | **0.50** |
+
+The exact formula achieves p ≈ 0.5, while the linear approximation undershoots badly.
+
+### Key Insights
+
+1. **The linear formula η = (1-w^{1/n})/a assumes constant curvature**—this fails for logistic and other nonlinear losses.
+
+2. **For logistic regression, an exact closed-form exists** because the gradient flow is integrable. The potential function is $f(\theta) = \theta + e^\theta$ for $y=1$ training.
+
+3. **Curvature varies along the trajectory**:
+   - Starting at $p \approx 0$: curvature ≈ 0 (slow initial learning)
+   - Moving toward $p = 0.5$: curvature increases to 0.25
+   - The exact formula accounts for this variation
+
+4. **Higher dimensions are harder**: The 1D case is integrable, but for $\theta \in \mathbb{R}^d$, no simple closed-form exists. The curvature becomes a matrix $H = p(1-p) x x^T$, and the trajectory depends on the input distribution.
+
+### Implications for Deep Learning
+
+- **EWC and similar methods estimate curvature once**—but the curvature changes as parameters move
+- **The cross-entropy loss has "natural protection"** near confident predictions ($p \to 0$ or $p \to 1$) because gradients become small
+- **Simple LR formulas don't directly apply** to nonlinear losses, but reducing LR still helps qualitatively
+
+### Code
+
+```bash
+python toy_1d_logistic_continued_training.py
+```
+
+---
+
 ## Does Chunk-Only Adjustment Compress the Scale?
 
 A natural question: does adjusting LR only at chunk boundaries give a more "compressed" range of adjustments compared to global decay?
