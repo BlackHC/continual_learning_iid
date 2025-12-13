@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Optional
 from tqdm import tqdm
 from collections import deque
+from torch.utils.data import Dataset
 
 try:
     import torch
@@ -68,6 +69,14 @@ class SimpleMLP(nn.Module):
 # Data utilities
 # ============================================================================
 
+@dataclass
+class Task:
+    """Represents a single task in continual learning."""
+    classes: list[int]
+    train: Dataset
+    test: Dataset
+
+
 def get_mnist(train=True):
     """Load MNIST dataset."""
     transform = transforms.Compose([
@@ -95,11 +104,11 @@ def create_tasks(num_tasks=5):
         task_classes = list(range(t * classes_per_task, (t + 1) * classes_per_task))
         train_subset = split_by_class(train_data, task_classes)
         test_subset = split_by_class(test_data, task_classes)
-        tasks.append({
-            'classes': task_classes,
-            'train': train_subset,
-            'test': test_subset,
-        })
+        tasks.append(Task(
+            classes=task_classes,
+            train=train_subset,
+            test=test_subset,
+        ))
     
     return tasks
 
@@ -272,7 +281,7 @@ def evaluate_all_tasks(model, tasks, device, batch_size=256) -> list[float]:
     """Evaluate on all tasks."""
     accs = []
     for task in tasks:
-        loader = DataLoader(task['test'], batch_size=batch_size, shuffle=False)
+        loader = DataLoader(task.test, batch_size=batch_size, shuffle=False)
         acc = evaluate(model, loader, device)
         accs.append(acc)
     return accs
@@ -284,7 +293,7 @@ def debug_predictions(model, tasks, device, batch_size=256):
     model.eval()
     print("\n  [DEBUG] Prediction distribution per task:")
     for task_idx, task in enumerate(tasks):
-        loader = DataLoader(task['test'], batch_size=batch_size, shuffle=False)
+        loader = DataLoader(task.test, batch_size=batch_size, shuffle=False)
         all_preds = []
         all_labels = []
         for x, y in loader:
@@ -303,7 +312,7 @@ def debug_predictions(model, tasks, device, batch_size=256):
         
         # Show which classes are being predicted
         top_preds = np.argsort(pred_counts)[::-1][:3]
-        print(f"    Task {task_idx+1} (classes {task['classes']}): "
+        print(f"    Task {task_idx+1} (classes {task.classes}): "
               f"preds → {dict(zip(top_preds, pred_counts[top_preds]))}, "
               f"correct={np.mean(all_preds == all_labels)*100:.1f}%")
 
@@ -354,7 +363,7 @@ def train_continual_with_curvature(
     current_curvature = None
     
     for task_idx, task in enumerate(tasks):
-        train_loader = DataLoader(task['train'], batch_size=batch_size, shuffle=True)
+        train_loader = DataLoader(task.train, batch_size=batch_size, shuffle=True)
         n_steps = len(train_loader) * epochs_per_task
         
         # Determine LR for this task
@@ -372,7 +381,7 @@ def train_continual_with_curvature(
             if lr is None:
                 lr = base_lr
             # Clamp LR to reasonable range
-            lr = max(lr, base_lr * 0.01)  # Don't go below 1% of base
+            # lr = max(lr, base_lr * 0.01)  # Don't go below 1% of base
             lr = min(lr, base_lr)  # Don't exceed base
         else:
             lr = base_lr
@@ -442,35 +451,74 @@ def train_continual_with_curvature(
     )
 
 
+def train_epoch_with_lr_decay(model, dataloader, optimizer, criterion, device, base_lr, decay_factor, global_step):
+    """Train for one epoch with per-step exponential LR decay."""
+    model.train()
+    total_loss = 0
+    correct = 0
+    total = 0
+    
+    for x, y in dataloader:
+        x, y = x.to(device), y.to(device)
+        
+        # Update LR for this step: lr = base_lr * (decay_factor ** step)
+        current_lr = base_lr * (decay_factor ** global_step[0])
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = current_lr
+        
+        optimizer.zero_grad()
+        logits = model(x)
+        loss = criterion(logits, y)
+        loss.backward()
+        optimizer.step()
+        
+        global_step[0] += 1  # Increment step counter
+        
+        total_loss += loss.item() * x.size(0)
+        correct += (logits.argmax(dim=1) == y).sum().item()
+        total += x.size(0)
+    
+    return total_loss / total, correct / total
+
+
 def train_continual_simple(
     tasks,
     device,
-    lr_schedule: list,  # LR for each task
+    base_lr: float,
+    decay_factor: float,  # Exponential decay factor per step
     epochs_per_task: int,
     batch_size: int,
     verbose: bool = False,
 ) -> ContinualResult:
     """
-    Train model continually with specified LR schedule.
+    Train model continually with per-step exponential LR decay.
     
-    lr_schedule: List of learning rates, one per task
+    LR decays as: lr = base_lr * (decay_factor ** step)
+    where step is the global training step number.
     """
     model = SimpleMLP().to(device)
     criterion = nn.CrossEntropyLoss()
+    optimizer = optim.SGD(model.parameters(), lr=base_lr)
     
     task_accs_history = []
     forgetting = {}
+    global_step = [0]  # Use list to allow modification in nested function
+    lrs_used = []  # Track LR at start of each task
     
     for task_idx, task in enumerate(tasks):
+        train_loader = DataLoader(task.train, batch_size=batch_size, shuffle=True)
+        
+        # Get current LR at start of task
+        current_lr = base_lr * (decay_factor ** global_step[0])
+        lrs_used.append(current_lr)
+        
         if verbose:
-            print(f"  Task {task_idx + 1}: LR = {lr_schedule[task_idx]:.6f}")
+            print(f"  Task {task_idx + 1}: starting LR = {current_lr:.6f} (step {global_step[0]})")
         
-        train_loader = DataLoader(task['train'], batch_size=batch_size, shuffle=True)
-        optimizer = optim.SGD(model.parameters(), lr=lr_schedule[task_idx])
-        
-        # Train on current task
+        # Train on current task with per-step decay
         for epoch in range(epochs_per_task):
-            train_epoch(model, train_loader, optimizer, criterion, device)
+            train_epoch_with_lr_decay(model, train_loader, optimizer, criterion, device, 
+                                      base_lr, decay_factor, global_step)
         
         # Evaluate on all tasks
         task_accs = evaluate_all_tasks(model, tasks, device, batch_size)
@@ -499,7 +547,7 @@ def train_continual_simple(
     
     return ContinualResult(
         task_accs_history=task_accs_history,
-        lrs=lr_schedule,
+        lrs=lrs_used,
         final_task_accs=final_task_accs,
         final_avg_acc=final_avg_acc,
         forgetting=forgetting,
@@ -512,7 +560,7 @@ def train_joint(tasks, device, lr, epochs, batch_size):
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.SGD(model.parameters(), lr=lr)
     
-    all_train = ConcatDataset([task['train'] for task in tasks])
+    all_train = ConcatDataset([task.train for task in tasks])
     train_loader = DataLoader(all_train, batch_size=batch_size, shuffle=True)
     
     for epoch in tqdm(range(epochs), desc="Joint training"):
@@ -570,8 +618,8 @@ def run_experiment():
     print("\nCreating Split MNIST tasks...")
     tasks = create_tasks(num_tasks=5)
     for i, task in enumerate(tasks):
-        print(f"  Task {i + 1}: classes {task['classes']}, "
-              f"{len(task['train'])} train, {len(task['test'])} test")
+        print(f"  Task {i + 1}: classes {task.classes}, "
+              f"{len(task.train)} train, {len(task.test)} test")
     
     # Settings
     base_lr = 0.01
@@ -616,12 +664,12 @@ def run_experiment():
     
     # Also run a heuristic factor-based decay for comparison
     print("\n" + "="*70)
-    print("METHOD 3: Heuristic (factor=0.5 per task)")
+    print("METHOD 3: Heuristic (global exponential decay, factor=0.99 per step)")
     print("="*70)
-    heuristic_lrs = [base_lr * (0.5 ** i) for i in range(5)]
     heuristic_result = train_continual_simple(
         tasks, device,
-        lr_schedule=heuristic_lrs,
+        base_lr=base_lr,
+        decay_factor=0.99,
         epochs_per_task=epochs_per_task,
         batch_size=batch_size,
         verbose=True,
@@ -642,7 +690,7 @@ def run_experiment():
     ax.bar(x - 0.5*width, [a*100 for a in formula_result.final_task_accs], width,
            label=f'Formula-based (avg={formula_result.final_avg_acc*100:.1f}%)', color='blue', alpha=0.7)
     ax.bar(x + 0.5*width, [a*100 for a in heuristic_result.final_task_accs], width,
-           label=f'Heuristic 0.5x (avg={heuristic_result.final_avg_acc*100:.1f}%)', color='orange', alpha=0.7)
+           label=f'Heuristic 0.7x (avg={heuristic_result.final_avg_acc*100:.1f}%)', color='orange', alpha=0.7)
     ax.bar(x + 1.5*width, [a*100 for a in joint_accs], width,
            label=f'Joint (avg={joint_avg*100:.1f}%)', color='green', alpha=0.7)
     ax.set_xlabel('Task')
@@ -658,7 +706,7 @@ def run_experiment():
     ax = axes[0, 1]
     ax.plot(range(1, 6), const_result.lrs, 'ro-', label='Constant', linewidth=2, markersize=8)
     ax.plot(range(1, 6), formula_result.lrs, 'bs-', label='Formula-based', linewidth=2, markersize=8)
-    ax.plot(range(1, 6), heuristic_result.lrs, 'g^-', label='Heuristic 0.5x', linewidth=2, markersize=8)
+    ax.plot(range(1, 6), heuristic_result.lrs, 'g^-', label='Heuristic 0.7x', linewidth=2, markersize=8)
     ax.set_xlabel('Task #')
     ax.set_ylabel('Learning Rate')
     ax.set_title('LR Schedules Used')
@@ -732,7 +780,7 @@ def run_experiment():
     
     # Plot 6: Summary comparison
     ax = axes[1, 2]
-    methods = ['Constant\nLR', 'Formula\n(online a)', 'Heuristic\n(0.5x)', 'Joint\n(upper bound)']
+    methods = ['Constant\nLR', 'Formula\n(online a)', 'Heuristic\n(0.7x)', 'Joint\n(upper bound)']
     avg_accs = [
         const_result.final_avg_acc * 100,
         formula_result.final_avg_acc * 100,
@@ -773,7 +821,7 @@ def run_experiment():
     print(f"{'Formula (online a)':<25} {formula_result.final_avg_acc*100:<10.1f} "
           f"{formula_result.final_task_accs[0]*100:<10.1f} "
           f"{formula_result.final_task_accs[4]*100:<10.1f}")
-    print(f"{'Heuristic (0.5x)':<25} {heuristic_result.final_avg_acc*100:<10.1f} "
+    print(f"{'Heuristic (0.7x)':<25} {heuristic_result.final_avg_acc*100:<10.1f} "
           f"{heuristic_result.final_task_accs[0]*100:<10.1f} "
           f"{heuristic_result.final_task_accs[4]*100:<10.1f}")
     print(f"{'Joint (upper bound)':<25} {joint_avg*100:<10.1f} "
