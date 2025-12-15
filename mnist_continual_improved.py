@@ -16,9 +16,7 @@ Improvements in this version:
 
 import numpy as np
 import matplotlib.pyplot as plt
-from pathlib import Path
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 from tqdm import tqdm
 from collections import deque
 from torch.utils.data import Dataset
@@ -341,10 +339,52 @@ def evaluate(model, dataloader, device):
     return correct / total if total > 0 else 0
 
 
+@torch.no_grad()
+def evaluate_multihead(model, dataloader, device, classes: list[int]):
+    """
+    Evaluate task-aware (multi-head) accuracy.
+    
+    Assumes oracle task identity at test time: predictions are restricted to the
+    labels (classes) that define the task (Split MNIST uses two labels per task),
+    and accuracy is computed within that subset.
+    """
+    model.eval()
+    correct = 0
+    total = 0
+    
+    classes_t = torch.tensor(classes, device=device, dtype=torch.long)
+    
+    for x, y in dataloader:
+        x, y = x.to(device), y.to(device)
+        logits = model(x)
+        
+        logits_task = logits.index_select(dim=1, index=classes_t)
+        pred_local = logits_task.argmax(dim=1)   # 0..len(classes)-1
+        pred_label = classes_t[pred_local]       # map back to original label IDs
+        
+        correct += (pred_label == y).sum().item()
+        total += x.size(0)
+    
+    return correct / total if total > 0 else 0
+
+
 def evaluate_all_tasks(model, tasks, device, batch_size=256) -> list[float]:
     """Evaluate on all tasks."""
     return [evaluate(model, DataLoader(task.test, batch_size=batch_size, shuffle=False), device) 
             for task in tasks]
+
+
+def evaluate_all_tasks_multihead(model, tasks, device, batch_size=256) -> list[float]:
+    """Evaluate multi-head (task-aware oracle) accuracy on all tasks."""
+    return [
+        evaluate_multihead(
+            model,
+            DataLoader(task.test, batch_size=batch_size, shuffle=False),
+            device,
+            task.classes,
+        )
+        for task in tasks
+    ]
 
 
 @torch.no_grad()
@@ -372,9 +412,12 @@ def get_task_confidence(model, task, device, batch_size=256) -> float:
 class ContinualResult:
     """Results from a continual learning run."""
     task_accs_history: list
+    task_accs_history_multihead: list
     lrs: list
     final_task_accs: list
     final_avg_acc: float
+    final_task_accs_multihead: list
+    final_avg_acc_multihead: float
     method_name: str
     curvature_estimates: list = None
     confidence_at_boundaries: list = None
@@ -404,6 +447,7 @@ def train_continual(
     estimator = SoftmaxCurvatureEstimator(window_size=50)
     
     task_accs_history = []
+    task_accs_history_multihead = []
     lrs_used = []
     curvature_estimates = []
     confidence_at_boundaries = []
@@ -465,17 +509,24 @@ def train_continual(
         
         # Evaluate
         task_accs = evaluate_all_tasks(model, tasks, device, batch_size)
+        task_accs_multi = evaluate_all_tasks_multihead(model, tasks, device, batch_size)
         task_accs_history.append(task_accs)
+        task_accs_history_multihead.append(task_accs_multi)
         
         if verbose:
             accs_str = ", ".join([f"T{i+1}:{a*100:.1f}%" for i, a in enumerate(task_accs)])
-            print(f"    → Accuracies: {accs_str}")
+            accs_multi_str = ", ".join([f"T{i+1}:{a*100:.1f}%" for i, a in enumerate(task_accs_multi)])
+            print(f"    → Single-head: {accs_str}")
+            print(f"      Multi-head : {accs_multi_str}")
     
     return ContinualResult(
         task_accs_history=task_accs_history,
+        task_accs_history_multihead=task_accs_history_multihead,
         lrs=lrs_used,
         final_task_accs=task_accs_history[-1],
         final_avg_acc=np.mean(task_accs_history[-1]),
+        final_task_accs_multihead=task_accs_history_multihead[-1],
+        final_avg_acc_multihead=np.mean(task_accs_history_multihead[-1]),
         method_name=method,
         curvature_estimates=curvature_estimates,
         confidence_at_boundaries=confidence_at_boundaries,
@@ -494,7 +545,9 @@ def train_joint(tasks, device, lr, epochs, batch_size):
     for epoch in tqdm(range(epochs), desc="Joint training"):
         train_epoch_simple(model, train_loader, optimizer, criterion, device)
     
-    return evaluate_all_tasks(model, tasks, device)
+    joint_single = evaluate_all_tasks(model, tasks, device)
+    joint_multi = evaluate_all_tasks_multihead(model, tasks, device)
+    return joint_single, joint_multi
 
 
 # ============================================================================
@@ -525,9 +578,11 @@ def run_experiment():
     
     # Joint training (upper bound)
     print("\nJoint training (upper bound)...")
-    joint_accs = train_joint(tasks, device, lr=base_lr, epochs=epochs_per_task*5, batch_size=batch_size)
+    joint_accs, joint_accs_multi = train_joint(tasks, device, lr=base_lr, epochs=epochs_per_task*5, batch_size=batch_size)
     joint_avg = np.mean(joint_accs)
-    print(f"  Joint average: {joint_avg*100:.1f}%")
+    joint_avg_multi = np.mean(joint_accs_multi)
+    print(f"  Joint average (single-head): {joint_avg*100:.1f}%")
+    print(f"  Joint average (multi-head) : {joint_avg_multi*100:.1f}%")
     
     # Run different methods
     methods = ["constant", "linear_formula", "corrected_formula", "adam"]
@@ -603,57 +658,120 @@ def run_experiment():
     ax.legend()
     ax.grid(True, alpha=0.3)
     
-    # Plot 4: Forgetting for constant LR
+    # Plot 4: Final multi-head task accuracies comparison
     ax = axes[1, 0]
-    result = results['constant']
-    for task_idx in range(5):
-        accs = []
-        for after_task, all_accs in enumerate(result.task_accs_history):
-            if task_idx <= after_task:
-                accs.append(all_accs[task_idx])
-        if accs:
-            x_vals = list(range(task_idx + 1, task_idx + 1 + len(accs)))
-            ax.plot(x_vals, [a*100 for a in accs], 'o-', label=f'Task {task_idx + 1}', linewidth=2)
-    ax.set_xlabel('After Training on Task #')
-    ax.set_ylabel('Accuracy (%)')
-    ax.set_title('Forgetting (Constant LR)')
-    ax.legend(fontsize=8)
-    ax.set_ylim(0, 105)
-    ax.grid(True, alpha=0.3)
+    for i, (method, result) in enumerate(results.items()):
+        offset = (i - len(results)/2 + 0.5) * width
+        ax.bar(
+            x + offset,
+            [a * 100 for a in result.final_task_accs_multihead],
+            width,
+            label=f'{method} ({result.final_avg_acc_multihead*100:.1f}%)',
+            color=colors.get(method, 'gray'),
+            alpha=0.7,
+        )
     
-    # Plot 5: Forgetting for Adam
+    ax.bar(
+        x + (len(results)/2 + 0.5) * width,
+        [a * 100 for a in joint_accs_multi],
+        width,
+        label=f'Joint ({joint_avg_multi*100:.1f}%)',
+        color='orange',
+        alpha=0.7,
+    )
+    
+    ax.set_xlabel('Task')
+    ax.set_ylabel('Multi-head Accuracy (%)')
+    ax.set_title('Final Task Accuracies (Multi-head / task-aware oracle)')
+    ax.set_xticks(x)
+    ax.set_xticklabels([f'T{i+1}' for i in range(5)])
+    ax.legend(fontsize=7, loc='lower left')
+    ax.grid(True, alpha=0.3, axis='y')
+    ax.set_ylim(0, 105)
+    
+    # Plot 5: Corrected formula per-task single-head vs multi-head (like forgetting plots)
     ax = axes[1, 1]
-    result = results['adam']
-    for task_idx in range(5):
-        accs = []
-        for after_task, all_accs in enumerate(result.task_accs_history):
-            if task_idx <= after_task:
-                accs.append(all_accs[task_idx])
-        if accs:
-            x_vals = list(range(task_idx + 1, task_idx + 1 + len(accs)))
-            ax.plot(x_vals, [a*100 for a in accs], 'o-', label=f'Task {task_idx + 1}', linewidth=2)
+    if 'corrected_formula' in results:
+        result = results['corrected_formula']
+        
+        task_colors = plt.cm.tab10(np.arange(5))
+        for task_idx in range(5):
+            x_vals = []
+            accs_single = []
+            accs_multi = []
+            for after_task in range(task_idx, 5):
+                x_vals.append(after_task + 1)
+                accs_single.append(result.task_accs_history[after_task][task_idx])
+                accs_multi.append(result.task_accs_history_multihead[after_task][task_idx])
+            
+            c = task_colors[task_idx]
+            ax.plot(
+                x_vals,
+                [a * 100 for a in accs_single],
+                'o-',
+                color=c,
+                label=f'T{task_idx + 1} single',
+                linewidth=2,
+                markersize=4,
+            )
+            ax.plot(
+                x_vals,
+                [a * 100 for a in accs_multi],
+                'o--',
+                color=c,
+                label=f'T{task_idx + 1} multi',
+                linewidth=2,
+                markersize=4,
+            )
+    
     ax.set_xlabel('After Training on Task #')
     ax.set_ylabel('Accuracy (%)')
-    ax.set_title('Forgetting (Adam)')
-    ax.legend(fontsize=8)
+    ax.set_title('Corrected Formula: Per-task Accuracy (Single vs Multi-head)')
+    ax.legend(fontsize=7, ncol=2)
     ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3)
     
-    # Plot 6: Summary comparison
+    # Plot 6: Summary comparison (single-head vs multi-head)
     ax = axes[1, 2]
     method_names = list(results.keys()) + ['Joint']
-    avg_accs = [r.final_avg_acc * 100 for r in results.values()] + [joint_avg * 100]
+    avg_accs_single = [r.final_avg_acc * 100 for r in results.values()] + [joint_avg * 100]
+    avg_accs_multi = [r.final_avg_acc_multihead * 100 for r in results.values()] + [joint_avg_multi * 100]
     bar_colors = [colors.get(m, 'gray') for m in results.keys()] + ['orange']
     
-    bars = ax.bar(range(len(method_names)), avg_accs, color=bar_colors, alpha=0.7)
-    ax.set_xticks(range(len(method_names)))
+    x_methods = np.arange(len(method_names))
+    bar_w = 0.35
+    
+    ax.bar(
+        x_methods - bar_w / 2,
+        avg_accs_single,
+        bar_w,
+        color=bar_colors,
+        alpha=0.35,
+        label='Single-head',
+        hatch='///',
+        edgecolor=bar_colors,
+        linewidth=1.5,
+        linestyle='--',
+    )
+    bars_multi = ax.bar(
+        x_methods + bar_w / 2,
+        avg_accs_multi,
+        bar_w,
+        color=bar_colors,
+        alpha=0.7,
+        label='Multi-head',
+    )
+    
+    ax.set_xticks(x_methods)
     ax.set_xticklabels([m.replace('_', '\n') for m in method_names], fontsize=8)
     ax.set_ylabel('Average Accuracy (%)')
-    ax.set_title('Method Comparison')
+    ax.set_title('Method Comparison (Single vs Multi-head)')
     ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3, axis='y')
     
-    for bar, val in zip(bars, avg_accs):
+    ax.legend(fontsize=8)
+    
+    for bar, val in zip(bars_multi, avg_accs_multi):
         ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1,
                 f'{val:.1f}%', ha='center', va='bottom', fontsize=9)
     
@@ -679,6 +797,16 @@ def run_experiment():
               f"{result.final_task_accs[4]*100:<10.1f}")
     print(f"{'Joint (upper)':<20} {joint_avg*100:<10.1f} "
           f"{joint_accs[0]*100:<10.1f} {joint_accs[4]*100:<10.1f}")
+    
+    print("\nMethod comparison (multi-head / task-aware oracle):")
+    print(f"{'Method':<20} {'Avg Acc':<10} {'T1 Acc':<10} {'T5 Acc':<10}")
+    print("-"*50)
+    for method, result in results.items():
+        print(f"{method:<20} {result.final_avg_acc_multihead*100:<10.1f} "
+              f"{result.final_task_accs_multihead[0]*100:<10.1f} "
+              f"{result.final_task_accs_multihead[4]*100:<10.1f}")
+    print(f"{'Joint (upper)':<20} {joint_avg_multi*100:<10.1f} "
+          f"{joint_accs_multi[0]*100:<10.1f} {joint_accs_multi[4]*100:<10.1f}")
     
     print("\n" + "="*70)
     print("KEY INSIGHTS FROM LOGISTIC REGRESSION ANALYSIS")
