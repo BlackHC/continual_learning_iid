@@ -467,7 +467,7 @@ def run_experiment():
     
     # Plot 4: Summary comparison
     ax = axes[1, 1]
-    method_names = ['Constant\nSGD', 'Constant\nAdam', 'Joint\nSGD', 'Joint\nAdam']
+    method_names = ['Vanilla\nSGD', 'Vanilla\nAdam', 'No CL\nSGD', 'No CL\nAdam']
     method_keys = ['constant_sgd', 'constant_adam', 'joint_sgd', 'joint_adam']
     
     avg_accs_single = [results[k].final_avg_acc * 100 for k in method_keys]
@@ -493,7 +493,7 @@ def run_experiment():
     ax.set_title('Summary: Method Comparison')
     ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3, axis='y')
-    ax.legend(fontsize=9, loc='upper left')
+    ax.legend(fontsize=9, loc='lower left')
     
     # Add value labels on bars
     for bar, val in zip(bars_multi, avg_accs_multi):
