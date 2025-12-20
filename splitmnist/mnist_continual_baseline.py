@@ -47,7 +47,7 @@ class SimpleMLP(nn.Module):
             layers.append(nn.ReLU())
             in_size = h
         
-        layers.append(nn.Linear(in_size, num_classes))
+        layers.append(nn.Linear(in_size, num_classes, bias=False))
         self.net = nn.Sequential(*layers)
     
     def forward(self, x):
