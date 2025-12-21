@@ -36,21 +36,25 @@ class DecorrelatedBatchNorm(nn.Module):
     Whitens activations using the batch covariance matrix:
     1. Compute batch mean μ
     2. Compute batch covariance Σ
-    3. Compute whitening matrix W = Σ^(-1/2) via eigendecomposition
+    3. Compute whitening matrix W = Σ^(-1/2)
     4. Transform: y = W @ (x - μ)
     5. Apply learnable affine transform: z = γ * y + β
     
-    For numerical stability, we use ZCA whitening with eigenvalue clamping.
+    Supports two whitening methods:
+    - 'cholesky': W = L^(-1) where Σ = L @ L^T (faster, O(n³/3))
+    - 'zca': W = U @ diag(1/sqrt(λ)) @ U^T (symmetric, preserves coordinates)
     """
     
     def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1,
-                 affine: bool = True, track_running_stats: bool = True):
+                 affine: bool = True, track_running_stats: bool = True,
+                 method: str = 'cholesky'):
         super().__init__()
         self.num_features = num_features
         self.eps = eps
         self.momentum = momentum
         self.affine = affine
         self.track_running_stats = track_running_stats
+        self.method = method
         
         if self.affine:
             # Learnable scale and shift (applied after whitening)
@@ -69,12 +73,14 @@ class DecorrelatedBatchNorm(nn.Module):
             self.register_buffer('running_cov', None)
             self.register_buffer('num_batches_tracked', None)
     
-    def _compute_whitening_matrix(self, cov: torch.Tensor) -> torch.Tensor:
+    def _compute_whitening_matrix_zca(self, cov: torch.Tensor) -> torch.Tensor:
         """
-        Compute whitening matrix W = Σ^(-1/2) using eigendecomposition.
+        Compute whitening matrix using ZCA (eigendecomposition).
         
         ZCA whitening: W = U @ diag(1/sqrt(λ)) @ U^T
         where Σ = U @ diag(λ) @ U^T
+        
+        Properties: Symmetric, preserves coordinate alignment.
         """
         # Eigendecomposition on CPU (not implemented for MPS)
         device = cov.device
@@ -89,6 +95,40 @@ class DecorrelatedBatchNorm(nn.Module):
         whitening_matrix = eigenvectors @ torch.diag(inv_sqrt_eigenvalues) @ eigenvectors.T
         
         return whitening_matrix.to(device)
+    
+    def _compute_whitening_matrix_cholesky(self, cov: torch.Tensor) -> torch.Tensor:
+        """
+        Compute whitening matrix using Cholesky decomposition.
+        
+        For Σ = L @ L^T (Cholesky):
+        - We want y = L^(-1) @ x such that Cov(y) = L^(-1) Σ L^(-T) = I
+        - Since we compute x @ W, we need W = L^(-T) (the transpose!)
+        
+        Properties: Faster (O(n³/3) vs O(n³)), typically more stable.
+        """
+        device = cov.device
+        cov_cpu = cov.cpu()
+        
+        try:
+            # Cholesky decomposition: Σ = L @ L^T
+            L = torch.linalg.cholesky(cov_cpu)
+            # We want x @ W such that Cov(xW) = W^T Σ W = I
+            # This requires W = L^(-T) (inverse transpose)
+            # L^(-T) = (L^T)^(-1), solve L^T @ W = I
+            L_inv_T = torch.linalg.solve_triangular(L.T, torch.eye(L.size(0)), upper=True)
+            W = L_inv_T
+        except RuntimeError:
+            # Fall back to ZCA if Cholesky fails (matrix not positive definite)
+            return self._compute_whitening_matrix_zca(cov)
+        
+        return W.to(device)
+    
+    def _compute_whitening_matrix(self, cov: torch.Tensor) -> torch.Tensor:
+        """Compute whitening matrix using the configured method."""
+        if self.method == 'cholesky':
+            return self._compute_whitening_matrix_cholesky(cov)
+        else:
+            return self._compute_whitening_matrix_zca(cov)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -148,7 +188,7 @@ class DBNGrouped(nn.Module):
     """
     
     def __init__(self, num_features: int, num_groups: int = 16, eps: float = 1e-5,
-                 momentum: float = 0.1, affine: bool = True):
+                 momentum: float = 0.1, affine: bool = True, method: str = 'cholesky'):
         super().__init__()
         self.num_features = num_features
         self.num_groups = num_groups
@@ -156,6 +196,7 @@ class DBNGrouped(nn.Module):
         self.eps = eps
         self.momentum = momentum
         self.affine = affine
+        self.method = method
         
         # Handle case where num_features doesn't divide evenly
         assert num_features % num_groups == 0, \
@@ -171,6 +212,26 @@ class DBNGrouped(nn.Module):
         self.register_buffer('running_cov', 
                             torch.eye(self.group_size).unsqueeze(0).repeat(num_groups, 1, 1))
     
+    def _compute_whitening_matrix(self, cov: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """Compute whitening matrix for a single group."""
+        cov_cpu = cov.cpu()
+        
+        if self.method == 'cholesky':
+            try:
+                L = torch.linalg.cholesky(cov_cpu)
+                # W = L^(-T) for x @ W to be whitened
+                W = torch.linalg.solve_triangular(L.T, torch.eye(L.size(0)), upper=True)
+                return W.to(device)
+            except RuntimeError:
+                pass  # Fall through to ZCA
+        
+        # ZCA fallback
+        eigenvalues, eigenvectors = torch.linalg.eigh(cov_cpu)
+        eigenvalues = torch.clamp(eigenvalues, min=self.eps)
+        inv_sqrt_eig = 1.0 / torch.sqrt(eigenvalues)
+        W = eigenvectors @ torch.diag(inv_sqrt_eig) @ eigenvectors.T
+        return W.to(device)
+    
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch_size = x.size(0)
         
@@ -183,8 +244,6 @@ class DBNGrouped(nn.Module):
             x_centered = x_grouped - group_mean.unsqueeze(0)
             
             # Compute covariance per group
-            # x_centered: (batch_size, num_groups, group_size)
-            # cov: (num_groups, group_size, group_size)
             x_centered_t = x_centered.transpose(0, 1)  # (num_groups, batch_size, group_size)
             group_cov = torch.bmm(
                 x_centered_t.transpose(1, 2),  # (num_groups, group_size, batch_size)
@@ -198,15 +257,7 @@ class DBNGrouped(nn.Module):
             # Compute whitening matrices for each group
             x_whitened_groups = []
             for g in range(self.num_groups):
-                cov = group_cov[g]
-                # Eigendecomposition on CPU (not implemented for MPS)
-                cov_cpu = cov.cpu()
-                eigenvalues, eigenvectors = torch.linalg.eigh(cov_cpu)
-                eigenvalues = torch.clamp(eigenvalues, min=self.eps)
-                inv_sqrt_eig = 1.0 / torch.sqrt(eigenvalues)
-                W = eigenvectors @ torch.diag(inv_sqrt_eig) @ eigenvectors.T
-                W = W.to(x.device)
-                
+                W = self._compute_whitening_matrix(group_cov[g], x.device)
                 x_g = x_centered[:, g, :]  # (batch_size, group_size)
                 x_whitened_groups.append(x_g @ W)
             
@@ -225,15 +276,7 @@ class DBNGrouped(nn.Module):
             
             x_whitened_groups = []
             for g in range(self.num_groups):
-                cov = self.running_cov[g]
-                # Eigendecomposition on CPU (not implemented for MPS)
-                cov_cpu = cov.cpu()
-                eigenvalues, eigenvectors = torch.linalg.eigh(cov_cpu)
-                eigenvalues = torch.clamp(eigenvalues, min=self.eps)
-                inv_sqrt_eig = 1.0 / torch.sqrt(eigenvalues)
-                W = eigenvectors @ torch.diag(inv_sqrt_eig) @ eigenvectors.T
-                W = W.to(x.device)
-                
+                W = self._compute_whitening_matrix(self.running_cov[g], x.device)
                 x_g = x_centered[:, g, :]
                 x_whitened_groups.append(x_g @ W)
             
@@ -252,7 +295,8 @@ class MLPWithDBN(nn.Module):
     """MLP with Decorrelated Batch Normalization."""
     
     def __init__(self, hidden_sizes=[400, 200], num_classes=10, 
-                 use_grouped: bool = True, num_groups: int = 8):
+                 use_grouped: bool = True, num_groups: int = 8,
+                 method: str = 'cholesky'):
         super().__init__()
         
         layers = []
@@ -262,9 +306,9 @@ class MLPWithDBN(nn.Module):
             layers.append(nn.Linear(in_size, h))
             # Add DBN before nonlinearity
             if use_grouped:
-                layers.append(DBNGrouped(h, num_groups=min(num_groups, h)))
+                layers.append(DBNGrouped(h, num_groups=min(num_groups, h), method=method))
             else:
-                layers.append(DecorrelatedBatchNorm(h))
+                layers.append(DecorrelatedBatchNorm(h, method=method))
             layers.append(nn.ReLU())
             in_size = h
         
@@ -339,9 +383,19 @@ def train_with_online_curvature(
     lr: float,
     epochs: int,
     model_name: str = "Model",
+    use_running_stats_for_curvature: bool = False,
+    running_stats_warmup_steps: int = 100,
 ) -> tuple[list[OnlineCurvatureSnapshot], list[float]]:
     """
     Train and compute effective curvature from actual training steps.
+    
+    Args:
+        use_running_stats_for_curvature: If True, use eval mode (running stats) for 
+            curvature measurement after warmup. This gives consistent normalization 
+            before/after the step. If False, use train mode (batch stats) - the 
+            curvature will be approximate for BN/DBN due to changing batch stats.
+        running_stats_warmup_steps: Number of steps to skip running stats mode
+            (to allow running statistics to converge).
     """
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.SGD(model.parameters(), lr=lr)
@@ -359,30 +413,48 @@ def train_with_online_curvature(
         for x, y in pbar:
             x, y = x.to(device), y.to(device)
             
-            # Forward pass, compute loss and gradients
-            optimizer.zero_grad()
-            logits = model(x)
-            loss_before = criterion(logits, y)
-            loss_before.backward()
+            # Decide whether to use running stats (after warmup)
+            use_running = use_running_stats_for_curvature and global_step >= running_stats_warmup_steps
             
-            # Record gradient norm
+            # Forward pass in train mode (updates running statistics)
+            model.train()
+            optimizer.zero_grad()
+            logits_train = model(x)
+            loss_train = criterion(logits_train, y)
+            loss_train.backward()
+            
+            # Record gradient norm (from training-mode forward pass)
             grad_norm_sq = sum(
                 (p.grad ** 2).sum().item() 
                 for p in model.parameters() if p.grad is not None
             )
             grad_norm = np.sqrt(grad_norm_sq)
             
-            # Take SGD step
+            if use_running:
+                # For curvature measurement, use eval mode (running stats)
+                # This gives consistent normalization before and after the step
+                model.eval()
+                with torch.no_grad():
+                    logits_before = model(x)
+                    loss_before_val = criterion(logits_before, y).item()
+            else:
+                # Use train-mode loss (batch stats may differ before/after step)
+                loss_before_val = loss_train.item()
+            
+            # Take SGD step (using gradients from train-mode forward pass)
             optimizer.step()
             
             # Recompute loss on SAME batch after step
-            # Keep in training mode to use same batch statistics for fair comparison
-            # Note: this means BN/DBN use the SAME batch stats as before the step
+            if use_running:
+                # Keep in eval mode for consistent comparison
+                pass  # already in eval mode
+            else:
+                model.train()  # Use batch stats for second pass too
+            
             with torch.no_grad():
                 logits_after = model(x)
                 loss_after = criterion(logits_after, y).item()
             
-            loss_before_val = loss_before.item()
             delta_loss = loss_before_val - loss_after
             
             # Compute effective curvature
@@ -447,10 +519,10 @@ def main():
     print("\nLoading MNIST...")
     train_data = get_mnist(train=True)
     test_data = get_mnist(train=False)
-    train_loader = DataLoader(train_data, batch_size=1024, shuffle=True)
+    train_loader = DataLoader(train_data, batch_size=128, shuffle=True)
     test_loader = DataLoader(test_data, batch_size=256, shuffle=False)
     
-    lr = 0.001
+    lr = 0.01
     epochs = 3
     
     # Train different models
@@ -484,7 +556,7 @@ def main():
     print("\n" + "="*60)
     print("Training MLP with Decorrelated BatchNorm (Grouped)...")
     print("="*60)
-    model_dbn = MLPWithDBN(use_grouped=False, num_groups=8).to(device)
+    model_dbn = MLPWithDBN(use_grouped=True, num_groups=8).to(device)
     snapshots_dbn, losses_dbn = train_with_online_curvature(
         model_dbn, train_loader, device, lr=lr, epochs=epochs, model_name="DBN"
     )
@@ -578,23 +650,34 @@ def main():
         print(f"  Late Median a_eff: {np.median(late_curv):.2f}")
         print(f"  Late Std a_eff:    {np.std(late_curv):.2f}")
     
-    # Analysis: Does DBN reduce curvature?
-    print("\n" + "="*70)
-    print("ANALYSIS: Effect of Whitening on Curvature")
-    print("="*70)
-    
-    simple_late = [s.effective_curvature for s in results['Simple MLP'][0][-len(results['Simple MLP'][0])//3:]]
-    bn_late = [s.effective_curvature for s in results['BatchNorm'][0][-len(results['BatchNorm'][0])//3:]]
-    dbn_late = [s.effective_curvature for s in results['DBN (Grouped)'][0][-len(results['DBN (Grouped)'][0])//3:]]
-    
-    print(f"\nSimple MLP median curvature: {np.median(simple_late):.2f}")
-    print(f"BatchNorm median curvature:  {np.median(bn_late):.2f} ({np.median(bn_late)/np.median(simple_late):.2f}x)")
-    print(f"DBN median curvature:        {np.median(dbn_late):.2f} ({np.median(dbn_late)/np.median(simple_late):.2f}x)")
-    
-    print("\n" + "="*70)
-    print("HYPOTHESIS: Whitening should reduce curvature by decorrelating")
-    print("the Hessian's off-diagonal terms, making optimization easier.")
-    print("="*70)
+    # Analysis: Compare curvatures if multiple models were run
+    if len(results) > 1:
+        print("\n" + "="*70)
+        print("ANALYSIS: Effect of Whitening on Curvature")
+        print("="*70)
+        
+        # Get late curvatures for each model
+        late_curvs = {}
+        for name, (snapshots, _) in results.items():
+            n = len(snapshots)
+            late_curvs[name] = [s.effective_curvature for s in snapshots[-n//3:]]
+        
+        # Print comparison
+        baseline_name = list(late_curvs.keys())[0]
+        baseline_median = np.median(late_curvs[baseline_name])
+        
+        for name, curvs in late_curvs.items():
+            median = np.median(curvs)
+            if name == baseline_name:
+                print(f"\n{name} median curvature: {median:.2f} (baseline)")
+            else:
+                ratio = median / baseline_median if baseline_median > 0 else float('inf')
+                print(f"{name} median curvature: {median:.2f} ({ratio:.2f}x)")
+        
+        print("\n" + "="*70)
+        print("HYPOTHESIS: Whitening should reduce curvature by decorrelating")
+        print("the Hessian's off-diagonal terms, making optimization easier.")
+        print("="*70)
 
 
 if __name__ == "__main__":
