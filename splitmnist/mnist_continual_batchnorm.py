@@ -205,26 +205,93 @@ class CurvatureEstimator:
         self.confidence_estimates.clear()
 
 
-def compute_lr_corrected(a: float, n_steps: int, num_old_tasks: int, num_total_tasks: int,
-                         confidence: float = 0.9) -> float:
+def logistic_potential(theta: float) -> float:
     """
-    Corrected LR formula that accounts for varying curvature.
+    Logistic potential f(θ) = θ + e^θ.
     
-    For softmax, curvature = p(1-p) varies with confidence.
-    When model is confident on old data, curvature is lower → need higher LR.
+    This function linearizes the gradient flow ODE for logistic regression.
+    For training on y=1: dθ/dt = η·(1-σ(θ)) integrates to f(θ_final) = f(θ_start) + η·t
+    """
+    return theta + np.exp(theta)
+
+
+def compute_logistic_correction_factor(theta_start: float, theta_target: float) -> float:
+    """
+    Compute correction factor for nonlinear logistic dynamics.
+    
+    The linear formula assumes: η_linear = (θ_target - θ_start) / (a·n)
+    The logistic formula gives: η_logistic = (f(θ_target) - f(θ_start)) / n
+    
+    The correction factor is:
+        (f(θ_target) - f(θ_start)) / (θ_target - θ_start)
+    
+    This accounts for the extra "push" needed due to the e^θ term.
+    When starting from very negative θ (high confidence), correction > 1.
+    """
+    delta_theta = theta_target - theta_start
+    if abs(delta_theta) < 1e-6:
+        return 1.0
+    
+    f_start = logistic_potential(theta_start)
+    f_target = logistic_potential(theta_target)
+    delta_f = f_target - f_start
+    
+    return delta_f / delta_theta
+
+
+def compute_lr_corrected(a: float, n_steps: int, num_old_tasks: int, num_total_tasks: int,
+                         confidence: float = 0.9,
+                         n_old_samples: int = None, n_new_samples: int = None) -> float:
+    """
+    Corrected LR formula using logistic regression insights.
+    
+    Key insight from toy/toy_1d_logistic_continued_training.py:
+    - The linear approximation η = (1-γ)/a underestimates required LR
+    - The exact logistic formula uses potential f(θ) = θ + e^θ
+    - Correction factor = (f(θ_target) - f(θ_start)) / (θ_target - θ_start)
+    
+    This factor accounts for the nonlinear dynamics:
+    - When model is confident (θ_start very negative), gradient is weak
+    - Need higher LR to compensate for the weak gradient
+    
+    If sample counts are provided, uses them for more accurate weighting.
+    Otherwise falls back to equal task weighting.
     """
     if num_old_tasks == 0:
         return None
     
-    w_old = num_old_tasks / num_total_tasks
+    if a < 1e-6:
+        a = 1e-6  # Prevent division by zero
+    
+    # Compute weight for old tasks
+    # If sample counts provided, use them; otherwise use task counts
+    if n_old_samples is not None and n_new_samples is not None:
+        n_total = n_old_samples + n_new_samples
+        w_old = n_old_samples / n_total
+    else:
+        w_old = num_old_tasks / num_total_tasks
+    
+    # Base LR from linear formula
     gamma = w_old ** (1.0 / n_steps)
     lr_base = (1.0 - gamma) / a
     
-    # Correction for varying curvature
-    old_task_curvature = confidence * (1 - confidence)
-    training_curvature = 0.25  # Max softmax curvature at p=0.5
-    correction = training_curvature / (old_task_curvature + 0.01)
-    correction = min(correction, 5.0)
+    # Estimate effective θ values for correction factor
+    # High confidence on old tasks → low probability for new task direction
+    p_new_start = np.clip(1 - confidence, 0.01, 0.99)
+    theta_start = np.log(p_new_start / (1 - p_new_start))  # logit
+    
+    # Target: balance based on sample counts
+    # Want P(new direction) = n_new / n_total after training
+    p_new_target = 1.0 - w_old
+    p_new_target = np.clip(p_new_target, 0.01, 0.99)
+    theta_target = np.log(p_new_target / (1 - p_new_target))  # logit
+    
+    # Compute logistic correction factor
+    # This is > 1 when starting from confident state (theta_start << 0)
+    correction = compute_logistic_correction_factor(theta_start, theta_target)
+    
+    # Clamp correction to reasonable range
+    correction = np.clip(correction, 0.1, 10.0)
     
     return lr_base * correction
 
@@ -368,14 +435,19 @@ def train_continual(
     
     current_curvature = None
     current_confidence = 0.5
+    total_old_samples = 0  # Track cumulative samples from old tasks
     
     for task_idx, task in enumerate(tasks):
         train_loader = DataLoader(task.train, batch_size=batch_size, shuffle=True)
         n_steps = len(train_loader) * epochs_per_task
+        n_new_samples = len(task.train)
         
         # Determine LR
         if use_corrected_lr and current_curvature is not None:
-            lr = compute_lr_corrected(current_curvature, n_steps, task_idx, task_idx + 1, current_confidence)
+            lr = compute_lr_corrected(
+                current_curvature, n_steps, task_idx, task_idx + 1, current_confidence,
+                n_old_samples=total_old_samples, n_new_samples=n_new_samples
+            )
             if lr is None:
                 lr = base_lr
             lr = min(lr, base_lr)
@@ -405,6 +477,7 @@ def train_continual(
         current_curvature = estimator.get_curvature()
         current_confidence = estimator.get_confidence()
         curvature_estimates.append(current_curvature)
+        total_old_samples += n_new_samples  # This task becomes "old" for subsequent tasks
         
         # Evaluate (single-head only)
         task_accs = evaluate_all_tasks(model, tasks, device, batch_size)
