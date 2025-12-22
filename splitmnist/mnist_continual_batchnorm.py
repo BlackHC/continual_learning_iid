@@ -164,9 +164,11 @@ class CurvatureEstimator:
     def __init__(self, window_size: int = 50):
         self.window_size = window_size
         self.curvature_estimates = deque(maxlen=window_size)
+        self.confidence_estimates = deque(maxlen=window_size)
         self.all_curvatures = []
     
-    def update(self, grad_norm_sq: float, loss_before: float, loss_after: float, lr: float):
+    def update(self, grad_norm_sq: float, loss_before: float, loss_after: float, 
+               lr: float, probs: torch.Tensor = None):
         """Update curvature estimate from a training step."""
         if grad_norm_sq < 1e-10:
             return
@@ -178,6 +180,12 @@ class CurvatureEstimator:
         
         self.curvature_estimates.append(a_eff)
         self.all_curvatures.append(a_eff)
+        
+        # Track confidence for corrected formula
+        if probs is not None:
+            max_probs = probs.max(dim=1)[0]
+            avg_confidence = max_probs.mean().item()
+            self.confidence_estimates.append(avg_confidence)
     
     def get_curvature(self) -> float:
         """Get smoothed curvature estimate (median of recent values)."""
@@ -185,9 +193,40 @@ class CurvatureEstimator:
             return 1.0
         return float(np.median(list(self.curvature_estimates)))
     
+    def get_confidence(self) -> float:
+        """Get average confidence."""
+        if len(self.confidence_estimates) == 0:
+            return 0.5
+        return float(np.mean(list(self.confidence_estimates)))
+    
     def reset_window(self):
         """Reset the sliding window (but keep history for plotting)."""
         self.curvature_estimates.clear()
+        self.confidence_estimates.clear()
+
+
+def compute_lr_corrected(a: float, n_steps: int, num_old_tasks: int, num_total_tasks: int,
+                         confidence: float = 0.9) -> float:
+    """
+    Corrected LR formula that accounts for varying curvature.
+    
+    For softmax, curvature = p(1-p) varies with confidence.
+    When model is confident on old data, curvature is lower → need higher LR.
+    """
+    if num_old_tasks == 0:
+        return None
+    
+    w_old = num_old_tasks / num_total_tasks
+    gamma = w_old ** (1.0 / n_steps)
+    lr_base = (1.0 - gamma) / a
+    
+    # Correction for varying curvature
+    old_task_curvature = confidence * (1 - confidence)
+    training_curvature = 0.25  # Max softmax curvature at p=0.5
+    correction = training_curvature / (old_task_curvature + 0.01)
+    correction = min(correction, 5.0)
+    
+    return lr_base * correction
 
 
 # ============================================================================
@@ -207,6 +246,7 @@ def train_epoch(model, dataloader, optimizer, criterion, device,
         
         optimizer.zero_grad()
         logits = model(x)
+        probs = F.softmax(logits, dim=1)
         loss = criterion(logits, y)
         loss_before = loss.item()
         loss.backward()
@@ -221,7 +261,7 @@ def train_epoch(model, dataloader, optimizer, criterion, device,
             with torch.no_grad():
                 logits_after = model(x)
                 loss_after = criterion(logits_after, y).item()
-            estimator.update(grad_norm_sq, loss_before, loss_after, lr)
+            estimator.update(grad_norm_sq, loss_before, loss_after, lr, probs.detach())
         else:
             optimizer.step()
         
@@ -298,24 +338,23 @@ def evaluate_all_tasks_multihead(model, tasks, device, batch_size=256) -> list[f
 class ContinualResult:
     """Results from a continual learning run."""
     task_accs_history: list
-    task_accs_history_multihead: list
     final_task_accs: list
     final_avg_acc: float
-    final_task_accs_multihead: list
-    final_avg_acc_multihead: float
     model_name: str
     curvature_estimates: list = None
+    lrs_used: list = None
 
 
 def train_continual(
     tasks,
     device,
-    lr: float,
+    base_lr: float,
     epochs_per_task: int,
     batch_size: int,
     model_class,
     model_name: str,
     use_adam: bool = False,
+    use_corrected_lr: bool = False,
     verbose: bool = True,
 ) -> ContinualResult:
     """Train continually on a sequence of tasks."""
@@ -324,11 +363,26 @@ def train_continual(
     estimator = CurvatureEstimator(window_size=50)
     
     task_accs_history = []
-    task_accs_history_multihead = []
     curvature_estimates = []
+    lrs_used = []
+    
+    current_curvature = None
+    current_confidence = 0.5
     
     for task_idx, task in enumerate(tasks):
         train_loader = DataLoader(task.train, batch_size=batch_size, shuffle=True)
+        n_steps = len(train_loader) * epochs_per_task
+        
+        # Determine LR
+        if use_corrected_lr and current_curvature is not None:
+            lr = compute_lr_corrected(current_curvature, n_steps, task_idx, task_idx + 1, current_confidence)
+            if lr is None:
+                lr = base_lr
+            lr = min(lr, base_lr)
+        else:
+            lr = base_lr
+        
+        lrs_used.append(lr)
         
         # Create optimizer
         if use_adam:
@@ -337,7 +391,8 @@ def train_continual(
             optimizer = optim.SGD(model.parameters(), lr=lr)
         
         if verbose:
-            print(f"  Task {task_idx + 1}: training on classes {task.classes}")
+            lr_info = f", LR={lr:.6f}" if use_corrected_lr else ""
+            print(f"  Task {task_idx + 1}: classes {task.classes}{lr_info}")
         
         # Reset curvature window for new task
         estimator.reset_window()
@@ -346,34 +401,30 @@ def train_continual(
         for epoch in range(epochs_per_task):
             train_epoch(model, train_loader, optimizer, criterion, device, estimator, lr)
         
-        # Store curvature estimate
-        curvature_estimates.append(estimator.get_curvature())
+        # Store estimates for next task
+        current_curvature = estimator.get_curvature()
+        current_confidence = estimator.get_confidence()
+        curvature_estimates.append(current_curvature)
         
-        # Evaluate
+        # Evaluate (single-head only)
         task_accs = evaluate_all_tasks(model, tasks, device, batch_size)
-        task_accs_multi = evaluate_all_tasks_multihead(model, tasks, device, batch_size)
         task_accs_history.append(task_accs)
-        task_accs_history_multihead.append(task_accs_multi)
         
         if verbose:
             accs_str = ", ".join([f"T{i+1}:{a*100:.1f}%" for i, a in enumerate(task_accs)])
-            accs_multi_str = ", ".join([f"T{i+1}:{a*100:.1f}%" for i, a in enumerate(task_accs_multi)])
-            print(f"    Single-head: {accs_str}")
-            print(f"    Multi-head:  {accs_multi_str}")
+            print(f"    → {accs_str}")
     
     return ContinualResult(
         task_accs_history=task_accs_history,
-        task_accs_history_multihead=task_accs_history_multihead,
         final_task_accs=task_accs_history[-1],
         final_avg_acc=np.mean(task_accs_history[-1]),
-        final_task_accs_multihead=task_accs_history_multihead[-1],
-        final_avg_acc_multihead=np.mean(task_accs_history_multihead[-1]),
         model_name=model_name,
         curvature_estimates=curvature_estimates,
+        lrs_used=lrs_used,
     )
 
 
-def train_joint(tasks, device, lr, epochs, batch_size, model_class):
+def train_joint(tasks, device, lr, epochs, batch_size, model_class, name=""):
     """Train jointly on all tasks (upper bound)."""
     model = model_class().to(device)
     criterion = nn.CrossEntropyLoss()
@@ -382,12 +433,10 @@ def train_joint(tasks, device, lr, epochs, batch_size, model_class):
     all_train = ConcatDataset([task.train for task in tasks])
     train_loader = DataLoader(all_train, batch_size=batch_size, shuffle=True)
     
-    for epoch in tqdm(range(epochs), desc="Joint training"):
+    for epoch in tqdm(range(epochs), desc=f"Joint {name}"):
         train_epoch(model, train_loader, optimizer, criterion, device)
     
-    joint_single = evaluate_all_tasks(model, tasks, device)
-    joint_multi = evaluate_all_tasks_multihead(model, tasks, device)
-    return joint_single, joint_multi
+    return evaluate_all_tasks(model, tasks, device)
 
 
 # ============================================================================
@@ -395,7 +444,7 @@ def train_joint(tasks, device, lr, epochs, batch_size, model_class):
 # ============================================================================
 
 def run_experiment():
-    """Compare SimpleMLP vs BatchNorm in continual learning."""
+    """Compare SimpleMLP vs BatchNorm in continual learning (single-head focus)."""
     # Device setup
     if torch.cuda.is_available():
         device = torch.device('cuda')
@@ -416,32 +465,34 @@ def run_experiment():
     epochs_per_task = 2
     batch_size = 128
     
-    # Configurations to test
+    # Configurations to test: (name, model_class, use_adam, use_corrected_lr)
     configs = [
-        ('Simple MLP', SimpleMLP, False),
-        ('BatchNorm MLP', MLPWithBatchNorm, False),
-        ('LayerNorm MLP', MLPWithLayerNorm, False),
-        ('Simple + Adam', SimpleMLP, True),
-        ('BatchNorm + Adam', MLPWithBatchNorm, True),
+        ('Simple', SimpleMLP, False, False),
+        ('Simple + Corrected', SimpleMLP, False, True),
+        ('BatchNorm', MLPWithBatchNorm, False, False),
+        ('BatchNorm + Corrected', MLPWithBatchNorm, False, True),
+        ('LayerNorm', MLPWithLayerNorm, False, False),
+        ('LayerNorm + Corrected', MLPWithLayerNorm, False, True),
     ]
     
     results = {}
     joint_results = {}
     
     # Run continual learning for each config
-    for name, model_class, use_adam in configs:
+    for name, model_class, use_adam, use_corrected in configs:
         print(f"\n{'='*70}")
         print(f"Config: {name}")
         print('='*70)
         
         result = train_continual(
             tasks, device,
-            lr=base_lr,
+            base_lr=base_lr,
             epochs_per_task=epochs_per_task,
             batch_size=batch_size,
             model_class=model_class,
             model_name=name,
             use_adam=use_adam,
+            use_corrected_lr=use_corrected,
             verbose=True,
         )
         results[name] = result
@@ -451,15 +502,14 @@ def run_experiment():
     print("JOINT TRAINING BASELINES (Upper Bound)")
     print("="*70)
     
-    for name, model_class, _ in [('Simple MLP', SimpleMLP, False), ('BatchNorm MLP', MLPWithBatchNorm, False)]:
+    for name, model_class in [('Simple', SimpleMLP), ('BatchNorm', MLPWithBatchNorm)]:
         print(f"\n  {name}...")
-        joint_single, joint_multi = train_joint(
+        joint_accs = train_joint(
             tasks, device, lr=base_lr, epochs=epochs_per_task*5, 
-            batch_size=batch_size, model_class=model_class
+            batch_size=batch_size, model_class=model_class, name=name
         )
-        joint_results[name] = (joint_single, joint_multi)
-        print(f"    Single-head: {np.mean(joint_single)*100:.1f}%")
-        print(f"    Multi-head:  {np.mean(joint_multi)*100:.1f}%")
+        joint_results[name] = joint_accs
+        print(f"    Accuracy: {np.mean(joint_accs)*100:.1f}%")
     
     # ========================================================================
     # Visualization
@@ -467,142 +517,145 @@ def run_experiment():
     
     fig, axes = plt.subplots(2, 3, figsize=(16, 10))
     
-    # Color scheme
+    # Color scheme - pair base and corrected versions
     colors = {
-        'Simple MLP': '#1f77b4',
-        'BatchNorm MLP': '#ff7f0e',
-        'LayerNorm MLP': '#2ca02c',
-        'Simple + Adam': '#9467bd',
-        'BatchNorm + Adam': '#d62728',
+        'Simple': '#1f77b4',
+        'Simple + Corrected': '#1f77b4',
+        'BatchNorm': '#ff7f0e',
+        'BatchNorm + Corrected': '#ff7f0e',
+        'LayerNorm': '#2ca02c',
+        'LayerNorm + Corrected': '#2ca02c',
     }
+    task_colors = plt.cm.tab10(np.arange(5))
     
-    # Plot 1: Final single-head accuracies
+    # Row 1: Forgetting curves for Simple, BatchNorm, LayerNorm
+    
+    # Plot 1: Simple MLP forgetting
     ax = axes[0, 0]
-    x = np.arange(5)
-    width = 0.15
-    
-    for i, (name, result) in enumerate(results.items()):
-        offset = (i - len(results)/2 + 0.5) * width
-        ax.bar(x + offset, [a*100 for a in result.final_task_accs], width,
-               label=f'{name} ({result.final_avg_acc*100:.1f}%)', 
-               color=colors.get(name, 'gray'), alpha=0.7)
-    
-    ax.set_xlabel('Task')
+    for key in ['Simple', 'Simple + Corrected']:
+        if key in results:
+            result = results[key]
+            linestyle = '-' if key == 'Simple' else '--'
+            for task_idx in range(5):
+                x_vals = []
+                accs = []
+                for after_task in range(task_idx, 5):
+                    x_vals.append(after_task + 1)
+                    accs.append(result.task_accs_history[after_task][task_idx])
+                label = f'T{task_idx+1}' if key == 'Simple' else None
+                ax.plot(x_vals, [a*100 for a in accs], linestyle, color=task_colors[task_idx],
+                       label=label, linewidth=2, markersize=4, marker='o')
+    ax.set_xlabel('After Training on Task #')
     ax.set_ylabel('Accuracy (%)')
-    ax.set_title('Final Task Accuracies (Single-head)')
-    ax.set_xticks(x)
-    ax.set_xticklabels([f'T{i+1}' for i in range(5)])
-    ax.legend(fontsize=7, loc='lower left')
-    ax.grid(True, alpha=0.3, axis='y')
+    ax.set_title('Simple MLP (solid=const, dashed=corrected)')
+    ax.legend(fontsize=8, loc='upper right')
     ax.set_ylim(0, 105)
+    ax.grid(True, alpha=0.3)
     
-    # Plot 2: Final multi-head accuracies
+    # Plot 2: BatchNorm forgetting
     ax = axes[0, 1]
-    for i, (name, result) in enumerate(results.items()):
-        offset = (i - len(results)/2 + 0.5) * width
-        ax.bar(x + offset, [a*100 for a in result.final_task_accs_multihead], width,
-               label=f'{name} ({result.final_avg_acc_multihead*100:.1f}%)', 
-               color=colors.get(name, 'gray'), alpha=0.7)
-    
-    ax.set_xlabel('Task')
+    for key in ['BatchNorm', 'BatchNorm + Corrected']:
+        if key in results:
+            result = results[key]
+            linestyle = '-' if key == 'BatchNorm' else '--'
+            for task_idx in range(5):
+                x_vals = []
+                accs = []
+                for after_task in range(task_idx, 5):
+                    x_vals.append(after_task + 1)
+                    accs.append(result.task_accs_history[after_task][task_idx])
+                label = f'T{task_idx+1}' if key == 'BatchNorm' else None
+                ax.plot(x_vals, [a*100 for a in accs], linestyle, color=task_colors[task_idx],
+                       label=label, linewidth=2, markersize=4, marker='o')
+    ax.set_xlabel('After Training on Task #')
     ax.set_ylabel('Accuracy (%)')
-    ax.set_title('Final Task Accuracies (Multi-head)')
-    ax.set_xticks(x)
-    ax.set_xticklabels([f'T{i+1}' for i in range(5)])
-    ax.legend(fontsize=7, loc='lower left')
-    ax.grid(True, alpha=0.3, axis='y')
+    ax.set_title('BatchNorm (solid=const, dashed=corrected)')
+    ax.legend(fontsize=8, loc='upper right')
     ax.set_ylim(0, 105)
+    ax.grid(True, alpha=0.3)
     
-    # Plot 3: Curvature comparison
+    # Plot 3: LayerNorm forgetting
     ax = axes[0, 2]
+    for key in ['LayerNorm', 'LayerNorm + Corrected']:
+        if key in results:
+            result = results[key]
+            linestyle = '-' if key == 'LayerNorm' else '--'
+            for task_idx in range(5):
+                x_vals = []
+                accs = []
+                for after_task in range(task_idx, 5):
+                    x_vals.append(after_task + 1)
+                    accs.append(result.task_accs_history[after_task][task_idx])
+                label = f'T{task_idx+1}' if key == 'LayerNorm' else None
+                ax.plot(x_vals, [a*100 for a in accs], linestyle, color=task_colors[task_idx],
+                       label=label, linewidth=2, markersize=4, marker='o')
+    ax.set_xlabel('After Training on Task #')
+    ax.set_ylabel('Accuracy (%)')
+    ax.set_title('LayerNorm (solid=const, dashed=corrected)')
+    ax.legend(fontsize=8, loc='upper right')
+    ax.set_ylim(0, 105)
+    ax.grid(True, alpha=0.3)
+    
+    # Row 2: LR schedules, Curvature, Summary
+    
+    # Plot 4: LR schedules (corrected methods only)
+    ax = axes[1, 0]
     for name, result in results.items():
-        if result.curvature_estimates:
+        if 'Corrected' in name and result.lrs_used:
+            ax.plot(range(1, 6), result.lrs_used, 'o-',
+                   label=name, color=colors.get(name, 'gray'), linewidth=2, markersize=6)
+    ax.axhline(y=0.01, color='gray', linestyle='--', linewidth=1, label='Base LR')
+    ax.set_xlabel('Task #')
+    ax.set_ylabel('Learning Rate')
+    ax.set_title('LR Schedules (Corrected Formula)')
+    ax.legend(fontsize=7)
+    ax.set_yscale('log')
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 5: Curvature comparison
+    ax = axes[1, 1]
+    for name, result in results.items():
+        if result.curvature_estimates and 'Corrected' not in name:
             ax.plot(range(1, 6), result.curvature_estimates, 'o-',
                    label=name, color=colors.get(name, 'gray'), linewidth=2, markersize=6)
     ax.set_xlabel('After Task #')
     ax.set_ylabel('Estimated Curvature (a)')
     ax.set_title('Curvature Estimates per Task')
-    ax.legend(fontsize=7)
-    ax.grid(True, alpha=0.3)
-    
-    # Plot 4: Forgetting curves for Simple MLP
-    ax = axes[1, 0]
-    if 'Simple MLP' in results:
-        result = results['Simple MLP']
-        task_colors = plt.cm.tab10(np.arange(5))
-        for task_idx in range(5):
-            x_vals = []
-            accs = []
-            for after_task in range(task_idx, 5):
-                x_vals.append(after_task + 1)
-                accs.append(result.task_accs_history_multihead[after_task][task_idx])
-            ax.plot(x_vals, [a*100 for a in accs], 'o-', color=task_colors[task_idx],
-                   label=f'Task {task_idx+1}', linewidth=2, markersize=6)
-    
-    ax.set_xlabel('After Training on Task #')
-    ax.set_ylabel('Multi-head Accuracy (%)')
-    ax.set_title('Simple MLP: Forgetting Curves')
     ax.legend(fontsize=8)
-    ax.set_ylim(0, 105)
-    ax.grid(True, alpha=0.3)
-    
-    # Plot 5: Forgetting curves for BatchNorm MLP
-    ax = axes[1, 1]
-    if 'BatchNorm MLP' in results:
-        result = results['BatchNorm MLP']
-        task_colors = plt.cm.tab10(np.arange(5))
-        for task_idx in range(5):
-            x_vals = []
-            accs = []
-            for after_task in range(task_idx, 5):
-                x_vals.append(after_task + 1)
-                accs.append(result.task_accs_history_multihead[after_task][task_idx])
-            ax.plot(x_vals, [a*100 for a in accs], 'o-', color=task_colors[task_idx],
-                   label=f'Task {task_idx+1}', linewidth=2, markersize=6)
-    
-    ax.set_xlabel('After Training on Task #')
-    ax.set_ylabel('Multi-head Accuracy (%)')
-    ax.set_title('BatchNorm MLP: Forgetting Curves')
-    ax.legend(fontsize=8)
-    ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3)
     
     # Plot 6: Summary comparison
     ax = axes[1, 2]
     
-    # Prepare data
     names = list(results.keys())
-    avg_single = [r.final_avg_acc * 100 for r in results.values()]
-    avg_multi = [r.final_avg_acc_multihead * 100 for r in results.values()]
+    avg_accs = [r.final_avg_acc * 100 for r in results.values()]
+    bar_colors = [colors.get(n, 'gray') for n in names]
+    alphas = [0.5 if 'Corrected' not in n else 0.9 for n in names]
     
     x_pos = np.arange(len(names))
-    bar_w = 0.35
+    bars = ax.bar(x_pos, avg_accs, color=bar_colors, alpha=0.7)
+    for bar, alpha in zip(bars, alphas):
+        bar.set_alpha(alpha)
     
-    bars1 = ax.bar(x_pos - bar_w/2, avg_single, bar_w, label='Single-head',
-                   color=[colors.get(n, 'gray') for n in names], alpha=0.4, hatch='///')
-    bars2 = ax.bar(x_pos + bar_w/2, avg_multi, bar_w, label='Multi-head',
-                   color=[colors.get(n, 'gray') for n in names], alpha=0.8)
-    
-    # Add joint training baselines as horizontal lines
-    if 'Simple MLP' in joint_results:
-        ax.axhline(y=np.mean(joint_results['Simple MLP'][1])*100, 
-                   color=colors['Simple MLP'], linestyle='--', linewidth=2,
-                   label=f'Simple Joint ({np.mean(joint_results["Simple MLP"][1])*100:.1f}%)')
-    if 'BatchNorm MLP' in joint_results:
-        ax.axhline(y=np.mean(joint_results['BatchNorm MLP'][1])*100, 
-                   color=colors['BatchNorm MLP'], linestyle='--', linewidth=2,
-                   label=f'BN Joint ({np.mean(joint_results["BatchNorm MLP"][1])*100:.1f}%)')
+    # Add joint training baselines
+    if 'Simple' in joint_results:
+        ax.axhline(y=np.mean(joint_results['Simple'])*100, 
+                   color=colors['Simple'], linestyle='--', linewidth=2,
+                   label=f'Simple Joint ({np.mean(joint_results["Simple"])*100:.1f}%)')
+    if 'BatchNorm' in joint_results:
+        ax.axhline(y=np.mean(joint_results['BatchNorm'])*100, 
+                   color=colors['BatchNorm'], linestyle='--', linewidth=2,
+                   label=f'BN Joint ({np.mean(joint_results["BatchNorm"])*100:.1f}%)')
     
     ax.set_xticks(x_pos)
-    ax.set_xticklabels([n.replace(' ', '\n') for n in names], fontsize=7)
+    ax.set_xticklabels([n.replace(' + ', '\n+') for n in names], fontsize=7)
     ax.set_ylabel('Average Accuracy (%)')
-    ax.set_title('Summary Comparison')
+    ax.set_title('Summary (Single-head)')
     ax.set_ylim(0, 105)
-    ax.legend(fontsize=6, loc='lower right')
+    ax.legend(fontsize=7, loc='upper right')
     ax.grid(True, alpha=0.3, axis='y')
     
-    # Add values on bars
-    for bar, val in zip(bars2, avg_multi):
+    for bar, val in zip(bars, avg_accs):
         ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1,
                 f'{val:.1f}', ha='center', va='bottom', fontsize=8)
     
@@ -616,53 +669,45 @@ def run_experiment():
     # ========================================================================
     
     print("\n" + "="*70)
-    print("SUMMARY: Effect of BatchNorm on Continual Learning")
+    print("SUMMARY: Effect of BatchNorm + Corrected LR on Continual Learning")
     print("="*70)
     
-    print("\nContinual learning results (multi-head accuracy):")
-    print(f"{'Configuration':<20} {'Avg Acc':<10} {'T1 Acc':<10} {'T5 Acc':<10} {'Avg Curv':<10}")
-    print("-"*60)
+    print("\nSingle-head accuracy results:")
+    print(f"{'Configuration':<25} {'Avg Acc':<10} {'T1 Acc':<10} {'T5 Acc':<10} {'Avg Curv':<10}")
+    print("-"*65)
     for name, result in results.items():
         avg_curv = np.mean(result.curvature_estimates) if result.curvature_estimates else 0
-        print(f"{name:<20} {result.final_avg_acc_multihead*100:<10.1f} "
-              f"{result.final_task_accs_multihead[0]*100:<10.1f} "
-              f"{result.final_task_accs_multihead[4]*100:<10.1f} "
+        print(f"{name:<25} {result.final_avg_acc*100:<10.1f} "
+              f"{result.final_task_accs[0]*100:<10.1f} "
+              f"{result.final_task_accs[4]*100:<10.1f} "
               f"{avg_curv:<10.2f}")
     
     print("\nJoint training baselines:")
-    for name, (single, multi) in joint_results.items():
-        print(f"  {name}: {np.mean(multi)*100:.1f}% (multi-head)")
+    for name, accs in joint_results.items():
+        print(f"  {name}: {np.mean(accs)*100:.1f}%")
     
     print("\n" + "="*70)
     print("KEY OBSERVATIONS")
     print("="*70)
     
     # Compute differences
-    simple_acc = results['Simple MLP'].final_avg_acc_multihead
-    bn_acc = results['BatchNorm MLP'].final_avg_acc_multihead
-    simple_curv = np.mean(results['Simple MLP'].curvature_estimates)
-    bn_curv = np.mean(results['BatchNorm MLP'].curvature_estimates)
+    simple_acc = results['Simple'].final_avg_acc
+    simple_corr_acc = results['Simple + Corrected'].final_avg_acc
+    bn_acc = results['BatchNorm'].final_avg_acc
+    bn_corr_acc = results['BatchNorm + Corrected'].final_avg_acc
     
     print(f"""
-1. BATCHNORM vs SIMPLE MLP:
-   - Simple MLP average accuracy:    {simple_acc*100:.1f}%
-   - BatchNorm MLP average accuracy: {bn_acc*100:.1f}%
-   - Difference: {(bn_acc - simple_acc)*100:+.1f}%
+1. EFFECT OF CORRECTED LR:
+   - Simple:    {simple_acc*100:.1f}% → {simple_corr_acc*100:.1f}% ({(simple_corr_acc - simple_acc)*100:+.1f}%)
+   - BatchNorm: {bn_acc*100:.1f}% → {bn_corr_acc*100:.1f}% ({(bn_corr_acc - bn_acc)*100:+.1f}%)
 
-2. CURVATURE:
-   - Simple MLP average curvature:    {simple_curv:.2f}
-   - BatchNorm MLP average curvature: {bn_curv:.2f}
-   - Ratio: {bn_curv/simple_curv:.2f}x
+2. BATCHNORM vs SIMPLE:
+   - Constant LR:   Simple {simple_acc*100:.1f}% vs BN {bn_acc*100:.1f}% ({(bn_acc - simple_acc)*100:+.1f}%)
+   - Corrected LR:  Simple {simple_corr_acc*100:.1f}% vs BN {bn_corr_acc*100:.1f}% ({(bn_corr_acc - simple_corr_acc)*100:+.1f}%)
 
-3. HYPOTHESIS:
-   - BatchNorm normalizes activations, which should stabilize training
-   - BUT running statistics track the training distribution
-   - When switching tasks, old running stats may not match new data distribution
-   - This could cause worse forgetting OR help maintain task-agnostic representations
-
-4. ADAM vs SGD:
-   - Adam with per-parameter adaptive LR often helps continual learning
-   - BatchNorm + Adam may provide complementary benefits
+3. CURVATURE:
+   - BatchNorm typically has lower curvature than Simple MLP
+   - Lower curvature → corrected formula suggests higher LR is safe
 """)
 
 
