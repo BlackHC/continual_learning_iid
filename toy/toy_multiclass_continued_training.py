@@ -775,6 +775,526 @@ def main():
     print("   - The principle (lower LR = more retention) still holds!")
 
 
+def train_multiclass_per_param_lr(theta_0: np.ndarray, targets: np.ndarray,
+                                   etas: np.ndarray, K: int) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Train multiclass classifier with per-parameter learning rates.
+    
+    Each parameter θ_k has its own learning rate η_k.
+    
+    For a sample from class c:
+        gradient_k = p_k - 1_{k=c}
+        Δθ_k = -η_k * gradient_k
+    
+    This is DIFFERENT from loss weighting:
+    - Loss weighting: weight depends on TARGET class (all params get same weight)
+    - Per-param LR: weight depends on PARAMETER (each param has own LR)
+    
+    Key insight: This allows independent control of how fast each class 
+    parameter changes, regardless of which class we're training on.
+    """
+    thetas = [theta_0.copy()]
+    probs = [softmax(theta_0)]
+    theta = theta_0.copy()
+    
+    for y in targets:
+        p = softmax(theta)
+        y_onehot = np.zeros(K)
+        y_onehot[y] = 1
+        
+        grad = p - y_onehot
+        # Per-parameter learning rates
+        theta = theta - etas * grad
+        thetas.append(theta.copy())
+        probs.append(softmax(theta))
+    
+    return np.array(thetas), np.array(probs)
+
+
+def analyze_per_param_lr_constraints(theta_start: np.ndarray, n_steps: int,
+                                      train_class: int, target_probs: np.ndarray) -> dict:
+    """
+    Analyze what per-parameter LRs would achieve the target probabilities.
+    
+    The dynamics when training on class c:
+        dθ_c/dt = η_c * (1 - p_c)      [increases]
+        dθ_k/dt = -η_k * p_k           [decreases for k ≠ c]
+    
+    Key insight: Even if we set η_0 = 0 (freeze θ_0), the probability p_0 
+    will STILL CHANGE because softmax normalizes across all θ values!
+    
+    p_0 = exp(θ_0) / Σ_j exp(θ_j)
+    
+    If θ_0 is fixed but θ_1 increases, p_0 decreases.
+    
+    So "freezing" a parameter doesn't preserve its probability!
+    
+    Returns analysis of the constraints and degrees of freedom.
+    """
+    p_start = softmax(theta_start)
+    K = len(theta_start)
+    
+    # For target probabilities, the corresponding θ values are:
+    # θ_k = log(p_k) + C (for any constant C, due to softmax invariance)
+    # Let's center at 0 for interpretability
+    theta_target = np.log(target_probs + 1e-10)
+    theta_target = theta_target - np.mean(theta_target)
+    
+    # The required change in θ
+    delta_theta = theta_target - theta_start
+    
+    return {
+        'theta_start': theta_start,
+        'theta_target': theta_target,
+        'delta_theta': delta_theta,
+        'p_start': p_start,
+        'p_target': target_probs,
+        'K': K,
+        'train_class': train_class,
+        'n_steps': n_steps
+    }
+
+
+def empirical_search_per_param_lr(theta_start: np.ndarray, target_probs: np.ndarray,
+                                   n_steps: int, train_class: int, K: int,
+                                   fixed_classes: list = None,
+                                   n_search: int = 50) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Search for per-parameter LRs that achieve target probabilities.
+    
+    If fixed_classes is provided, those parameters will have η=0 (frozen).
+    """
+    targets = np.full(n_steps, train_class)
+    
+    if fixed_classes is None:
+        fixed_classes = []
+    
+    # Search over a grid of learning rates for non-frozen parameters
+    free_params = [k for k in range(K) if k not in fixed_classes]
+    
+    if len(free_params) == 0:
+        # All frozen - just return zeros
+        return np.zeros(K), theta_start
+    
+    best_etas = np.zeros(K)
+    best_distance = float('inf')
+    best_final_probs = None
+    
+    # Grid search over free parameters
+    eta_range = np.linspace(0.001, 0.5, n_search)
+    
+    if len(free_params) == 1:
+        # 1D search
+        for eta in eta_range:
+            etas = np.zeros(K)
+            etas[free_params[0]] = eta
+            _, probs = train_multiclass_per_param_lr(theta_start, targets, etas, K)
+            dist = np.sum((probs[-1] - target_probs) ** 2)
+            if dist < best_distance:
+                best_distance = dist
+                best_etas = etas.copy()
+                best_final_probs = probs[-1]
+    
+    elif len(free_params) == 2:
+        # 2D search
+        for eta1 in eta_range[::2]:  # Coarser for speed
+            for eta2 in eta_range[::2]:
+                etas = np.zeros(K)
+                etas[free_params[0]] = eta1
+                etas[free_params[1]] = eta2
+                _, probs = train_multiclass_per_param_lr(theta_start, targets, etas, K)
+                dist = np.sum((probs[-1] - target_probs) ** 2)
+                if dist < best_distance:
+                    best_distance = dist
+                    best_etas = etas.copy()
+                    best_final_probs = probs[-1]
+    
+    else:
+        # For K > 3, just do random search
+        for _ in range(n_search ** 2):
+            etas = np.zeros(K)
+            for k in free_params:
+                etas[k] = np.random.uniform(0.001, 0.5)
+            _, probs = train_multiclass_per_param_lr(theta_start, targets, etas, K)
+            dist = np.sum((probs[-1] - target_probs) ** 2)
+            if dist < best_distance:
+                best_distance = dist
+                best_etas = etas.copy()
+                best_final_probs = probs[-1]
+    
+    return best_etas, best_final_probs
+
+
+def run_per_param_lr_analysis():
+    """
+    Analyze per-parameter learning rates for continual learning.
+    """
+    print()
+    print("=" * 70)
+    print("PART 4: Per-Parameter Learning Rate Analysis")
+    print("=" * 70)
+    print()
+    
+    K = 3
+    eta_base = 0.5
+    n_1 = 100
+    n_2 = 100
+    
+    # Initial training on D1
+    theta_init = np.zeros(K)
+    D1 = np.zeros(n_1, dtype=int)
+    D2 = np.ones(n_2, dtype=int)
+    
+    # Train on D1 with uniform LR
+    thetas_D1, probs_D1 = train_multiclass(theta_init, D1, eta_base, K)
+    theta_after_D1 = thetas_D1[-1]
+    p_after_D1 = probs_D1[-1]
+    
+    print("After D1 training (class 0):")
+    print(f"  θ = {theta_after_D1}")
+    print(f"  p = {p_after_D1}")
+    print()
+    
+    # Target: balanced (p_0 = p_1 = 0.5, p_2 ≈ 0)
+    target_probs = np.array([0.5, 0.5, 0.0001])
+    target_probs = target_probs / target_probs.sum()  # Normalize
+    
+    print(f"Target probabilities: {target_probs}")
+    print()
+    
+    # ===== KEY INSIGHT: Freezing θ doesn't preserve p =====
+    print("=" * 70)
+    print("KEY INSIGHT: Freezing θ_k ≠ Preserving p_k")
+    print("=" * 70)
+    print()
+    print("If we freeze θ_0 (η_0 = 0) while training on class 1:")
+    print("  - θ_0 stays constant")
+    print("  - But θ_1 increases")
+    print("  - Due to softmax: p_0 = exp(θ_0) / Σ exp(θ_j)")
+    print("  - So p_0 DECREASES even though θ_0 is frozen!")
+    print()
+    
+    # Demonstrate this
+    etas_freeze_0 = np.array([0.0, 0.5, 0.5])
+    thetas_freeze_0, probs_freeze_0 = train_multiclass_per_param_lr(
+        theta_after_D1, D2, etas_freeze_0, K
+    )
+    
+    print(f"With η = {etas_freeze_0} (freeze θ_0):")
+    print(f"  θ_0: {theta_after_D1[0]:.4f} → {thetas_freeze_0[-1, 0]:.4f} (no change)")
+    print(f"  p_0: {p_after_D1[0]:.4f} → {probs_freeze_0[-1, 0]:.4f} (DECREASED!)")
+    print()
+    
+    # ===== Compare different strategies =====
+    print("=" * 70)
+    print("Comparing Per-Param LR Strategies")
+    print("=" * 70)
+    print()
+    
+    # Strategy 1: Uniform LR (baseline)
+    etas_uniform = np.array([eta_base, eta_base, eta_base])
+    thetas_uniform, probs_uniform = train_multiclass_per_param_lr(
+        theta_after_D1, D2, etas_uniform, K
+    )
+    
+    # Strategy 2: Freeze class 0 completely
+    etas_freeze = np.array([0.0, eta_base, eta_base])
+    thetas_freeze, probs_freeze = train_multiclass_per_param_lr(
+        theta_after_D1, D2, etas_freeze, K
+    )
+    
+    # Strategy 3: Lower LR for class 0 (partial preservation)
+    etas_partial = np.array([0.1, eta_base, eta_base])
+    thetas_partial, probs_partial = train_multiclass_per_param_lr(
+        theta_after_D1, D2, etas_partial, K
+    )
+    
+    # Strategy 4: Empirical search for optimal per-param LRs
+    etas_optimal, probs_optimal = empirical_search_per_param_lr(
+        theta_after_D1, target_probs, n_2, train_class=1, K=K, n_search=30
+    )
+    
+    # Strategy 5: Only tune η_1, keep others at 0
+    etas_only_1, probs_only_1 = empirical_search_per_param_lr(
+        theta_after_D1, target_probs, n_2, train_class=1, K=K,
+        fixed_classes=[0, 2], n_search=100
+    )
+    
+    # Strategy 6: Global LR scaling (previous approach)
+    counts_balanced = np.array([n_1, n_2, 0.01])
+    theta_target_bal = compute_target_theta(counts_balanced)
+    eta_global, _ = empirical_search_eta(theta_after_D1, theta_target_bal, n_2, 
+                                          train_class=1, K=K, n_search=100)
+    etas_global = np.array([eta_global, eta_global, eta_global])
+    thetas_global, probs_global = train_multiclass_per_param_lr(
+        theta_after_D1, D2, etas_global, K
+    )
+    
+    print(f"{'Strategy':<35} {'η_0':>8} {'η_1':>8} {'η_2':>8} {'p_0':>8} {'p_1':>8} {'Error':>8}")
+    print("-" * 90)
+    print(f"{'Uniform (same LR)':<35} {etas_uniform[0]:>8.4f} {etas_uniform[1]:>8.4f} {etas_uniform[2]:>8.4f} {probs_uniform[-1, 0]:>8.4f} {probs_uniform[-1, 1]:>8.4f} {np.sum((probs_uniform[-1] - target_probs)**2):>8.4f}")
+    print(f"{'Freeze θ_0 (η_0=0)':<35} {etas_freeze[0]:>8.4f} {etas_freeze[1]:>8.4f} {etas_freeze[2]:>8.4f} {probs_freeze[-1, 0]:>8.4f} {probs_freeze[-1, 1]:>8.4f} {np.sum((probs_freeze[-1] - target_probs)**2):>8.4f}")
+    print(f"{'Partial (η_0=0.1)':<35} {etas_partial[0]:>8.4f} {etas_partial[1]:>8.4f} {etas_partial[2]:>8.4f} {probs_partial[-1, 0]:>8.4f} {probs_partial[-1, 1]:>8.4f} {np.sum((probs_partial[-1] - target_probs)**2):>8.4f}")
+    print(f"{'Only tune η_1 (others=0)':<35} {etas_only_1[0]:>8.4f} {etas_only_1[1]:>8.4f} {etas_only_1[2]:>8.4f} {probs_only_1[0]:>8.4f} {probs_only_1[1]:>8.4f} {np.sum((probs_only_1 - target_probs)**2):>8.4f}")
+    print(f"{'Global LR (prev approach)':<35} {etas_global[0]:>8.4f} {etas_global[1]:>8.4f} {etas_global[2]:>8.4f} {probs_global[-1, 0]:>8.4f} {probs_global[-1, 1]:>8.4f} {np.sum((probs_global[-1] - target_probs)**2):>8.4f}")
+    print(f"{'Optimal per-param LRs':<35} {etas_optimal[0]:>8.4f} {etas_optimal[1]:>8.4f} {etas_optimal[2]:>8.4f} {probs_optimal[0]:>8.4f} {probs_optimal[1]:>8.4f} {np.sum((probs_optimal - target_probs)**2):>8.4f}")
+    print(f"{'Target':<35} {'-':>8} {'-':>8} {'-':>8} {target_probs[0]:>8.4f} {target_probs[1]:>8.4f} {'0.0000':>8}")
+    print()
+    
+    # ===== Analytical insight for per-param LR =====
+    print("=" * 70)
+    print("Analytical Insight: The Two-Class Subproblem")
+    print("=" * 70)
+    print()
+    print("When training on class 1 with per-param LRs [η_0, η_1, η_2]:")
+    print()
+    print("  dθ_0/dt = -η_0 * p_0          (θ_0 decreases if η_0 > 0)")
+    print("  dθ_1/dt = +η_1 * (1 - p_1)    (θ_1 increases)")
+    print("  dθ_2/dt = -η_2 * p_2          (θ_2 decreases if η_2 > 0)")
+    print()
+    print("For the log-odds θ_1 - θ_0:")
+    print("  d(θ_1 - θ_0)/dt = η_1*(1-p_1) + η_0*p_0")
+    print()
+    print("If we want θ_1 - θ_0 to reach 0 (for p_0 = p_1):")
+    print("  Need the cumulative change = θ_start_0 - θ_start_1")
+    print()
+    
+    delta_01 = theta_after_D1[0] - theta_after_D1[1]
+    print(f"Current θ_0 - θ_1 = {delta_01:.4f}")
+    print(f"Target θ_0 - θ_1 = 0 (for p_0 = p_1)")
+    print()
+    
+    # ===== Can we derive analytical per-param LRs? =====
+    print("=" * 70)
+    print("Can We Derive Analytical Per-Param LRs?")
+    print("=" * 70)
+    print()
+    
+    # For p_0 = p_1 at end, we need θ_0 = θ_1 (modulo constant)
+    # The dynamics are still coupled through softmax, but we have more knobs
+    
+    # Key observation: if we set η_0 = η_2 = 0 (freeze all except class 1),
+    # then only θ_1 changes, and we get a simple 1D problem:
+    #   dθ_1/dt = η_1 * (1 - p_1)
+    # This is exactly the logistic case! We can use f(θ) = θ + e^θ
+    
+    print("SPECIAL CASE: η_0 = η_2 = 0 (only train θ_1)")
+    print()
+    print("This reduces to the binary logistic case!")
+    print("The dynamics for θ_1 are:")
+    print("  dθ_1/dt = η_1 * (1 - p_1)")
+    print()
+    print("With θ_0, θ_2 fixed, p_1 = exp(θ_1) / (exp(θ_0) + exp(θ_1) + exp(θ_2))")
+    print()
+    print("Let Z_fixed = exp(θ_0) + exp(θ_2) (constant)")
+    print("Then p_1 = 1 / (1 + Z_fixed * exp(-θ_1))")
+    print()
+    print("This is a shifted sigmoid! The potential function generalizes:")
+    print("  f(θ_1) = θ_1 + Z_fixed * exp(-θ_1)")
+    print()
+    
+    # Compute the analytical LR for this case
+    Z_fixed = np.exp(theta_after_D1[0]) + np.exp(theta_after_D1[2])
+    theta_1_start = theta_after_D1[1]
+    
+    # For target p_1 = 0.5 with p_2 ≈ 0:
+    # p_1 = exp(θ_1) / (exp(θ_0) + exp(θ_1) + exp(θ_2))
+    # 0.5 = exp(θ_1) / (Z_fixed + exp(θ_1))
+    # 0.5 * Z_fixed + 0.5 * exp(θ_1) = exp(θ_1)
+    # 0.5 * Z_fixed = 0.5 * exp(θ_1)
+    # θ_1_target = log(Z_fixed)
+    
+    theta_1_target = np.log(Z_fixed)
+    
+    # The potential: f(θ) = θ + Z_fixed * exp(-θ)
+    # (analogous to f(θ) = θ + exp(θ) in binary case, but shifted)
+    # Wait, let me re-derive...
+    #
+    # For training on class 1 with only θ_1 changing:
+    # dθ_1/dt = η * (1 - p_1) where p_1 = σ(θ_1 - log(Z_fixed))
+    # Let φ = θ_1 - log(Z_fixed), then p_1 = σ(φ)
+    # dφ/dt = η * (1 - σ(φ))
+    # This integrates to: φ + exp(φ) = η*t + C
+    
+    phi_start = theta_1_start - np.log(Z_fixed)
+    phi_target = theta_1_target - np.log(Z_fixed)  # = 0 for p_1 = 0.5
+    
+    f_phi_start = phi_start + np.exp(phi_start)
+    f_phi_target = phi_target + np.exp(phi_target)  # = 0 + 1 = 1
+    
+    eta_1_analytical = (f_phi_target - f_phi_start) / n_2
+    
+    print(f"Analytical solution (only tune η_1):")
+    print(f"  Z_fixed = exp(θ_0) + exp(θ_2) = {Z_fixed:.4f}")
+    print(f"  θ_1_start = {theta_1_start:.4f}")
+    print(f"  θ_1_target = log(Z_fixed) = {theta_1_target:.4f}")
+    print(f"  φ_start = θ_1_start - log(Z_fixed) = {phi_start:.4f}")
+    print(f"  f(φ_start) = {f_phi_start:.4f}")
+    print(f"  f(φ_target) = {f_phi_target:.4f}")
+    print(f"  η_1 = (f(φ_target) - f(φ_start)) / n = {eta_1_analytical:.6f}")
+    print()
+    
+    # Test this analytical solution
+    etas_analytical = np.array([0.0, eta_1_analytical, 0.0])
+    thetas_analytical, probs_analytical = train_multiclass_per_param_lr(
+        theta_after_D1, D2, etas_analytical, K
+    )
+    
+    print(f"Testing analytical η = {etas_analytical}:")
+    print(f"  Final p = {probs_analytical[-1]}")
+    print(f"  Target p ≈ [0.5, 0.5, ~0]")
+    print(f"  Error = {np.sum((probs_analytical[-1] - target_probs)**2):.6f}")
+    print()
+    
+    # ===== Visualization =====
+    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+    
+    # Plot 1: Show that freezing θ doesn't preserve p
+    ax = axes[0, 0]
+    t = np.arange(n_2 + 1)
+    ax.plot(t, probs_freeze_0[:, 0], 'b-', linewidth=2, label='p_0 (θ_0 frozen!)')
+    ax.plot(t, probs_freeze_0[:, 1], 'r-', linewidth=2, label='p_1')
+    ax.axhline(y=p_after_D1[0], color='b', linestyle='--', alpha=0.5, label=f'p_0 start={p_after_D1[0]:.3f}')
+    ax.set_xlabel('Step')
+    ax.set_ylabel('Probability')
+    ax.set_title('Freezing θ_0 Still Changes p_0!\n(Due to softmax normalization)')
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 2: Compare strategies
+    ax = axes[0, 1]
+    strategies = ['Uniform', 'Freeze θ_0', 'Partial', 'Global', 'Analytical']
+    p0_final = [probs_uniform[-1, 0], probs_freeze[-1, 0], probs_partial[-1, 0], 
+                probs_global[-1, 0], probs_analytical[-1, 0]]
+    p1_final = [probs_uniform[-1, 1], probs_freeze[-1, 1], probs_partial[-1, 1],
+                probs_global[-1, 1], probs_analytical[-1, 1]]
+    
+    x = np.arange(len(strategies))
+    width = 0.35
+    ax.bar(x - width/2, p0_final, width, label='p_0', color='blue', alpha=0.7)
+    ax.bar(x + width/2, p1_final, width, label='p_1', color='red', alpha=0.7)
+    ax.axhline(y=0.5, color='orange', linestyle='--', linewidth=2, label='Target 0.5')
+    ax.set_xticks(x)
+    ax.set_xticklabels(strategies, rotation=15)
+    ax.set_ylabel('Final Probability')
+    ax.set_title('Comparing LR Strategies')
+    ax.legend()
+    ax.set_ylim(0, 1.1)
+    
+    # Plot 3: Trajectory comparison
+    ax = axes[0, 2]
+    ax.plot(t, probs_uniform[:, 1], 'r-', linewidth=2, alpha=0.5, label='Uniform')
+    ax.plot(t, probs_global[:, 1], 'g-', linewidth=2, label='Global scaled')
+    ax.plot(t, probs_analytical[:, 1], 'm--', linewidth=2, label='Analytical (only η_1)')
+    ax.axhline(y=0.5, color='orange', linestyle='--', linewidth=2, alpha=0.5)
+    ax.set_xlabel('Step')
+    ax.set_ylabel('p_1')
+    ax.set_title('p_1 Trajectories Under Different Strategies')
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 4: θ trajectories for analytical solution
+    ax = axes[1, 0]
+    ax.plot(t, thetas_analytical[:, 0], 'b-', linewidth=2, label='θ_0 (frozen)')
+    ax.plot(t, thetas_analytical[:, 1], 'r-', linewidth=2, label='θ_1')
+    ax.plot(t, thetas_analytical[:, 2], 'g-', linewidth=2, label='θ_2 (frozen)')
+    ax.axhline(y=theta_1_target, color='r', linestyle='--', alpha=0.5, label=f'θ_1 target = {theta_1_target:.2f}')
+    ax.set_xlabel('Step')
+    ax.set_ylabel('θ')
+    ax.set_title('θ Trajectories (Analytical Solution)')
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 5: Phase space p_0 vs p_1
+    ax = axes[1, 1]
+    ax.plot(probs_uniform[:, 0], probs_uniform[:, 1], 'gray', linewidth=1, alpha=0.5, label='Uniform')
+    ax.plot(probs_global[:, 0], probs_global[:, 1], 'g-', linewidth=2, label='Global scaled')
+    ax.plot(probs_analytical[:, 0], probs_analytical[:, 1], 'm--', linewidth=2, label='Analytical')
+    ax.scatter([p_after_D1[0]], [p_after_D1[1]], color='blue', s=100, marker='o', zorder=5, label='Start')
+    ax.scatter([target_probs[0]], [target_probs[1]], color='orange', s=150, marker='*', zorder=5, label='Target')
+    ax.plot([0, 1], [1, 0], 'k--', alpha=0.3)
+    ax.set_xlabel('p_0')
+    ax.set_ylabel('p_1')
+    ax.set_title('Phase Space: Different Strategies')
+    ax.legend(fontsize=8)
+    ax.set_xlim(-0.05, 1.05)
+    ax.set_ylim(-0.05, 1.05)
+    ax.set_aspect('equal')
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 6: Explanation
+    ax = axes[1, 2]
+    ax.axis('off')
+    
+    explanation = f"""
+    PER-PARAMETER LEARNING RATES
+    
+    Key Difference from Loss Weighting:
+    • Loss weight: depends on TARGET class
+    • Per-param LR: depends on PARAMETER
+    
+    ─────────────────────────────────────────
+    
+    CRITICAL INSIGHT: Freezing θ ≠ Preserving p
+    
+    If η_0 = 0 (θ_0 frozen), but η_1 > 0:
+    • θ_0 stays constant
+    • θ_1 increases
+    • p_0 = exp(θ_0) / Σ exp(θ_j) DECREASES!
+    
+    ─────────────────────────────────────────
+    
+    ANALYTICAL SOLUTION (only tune η_1):
+    
+    With θ_0, θ_2 frozen, the problem becomes:
+        dθ_1/dt = η_1 * (1 - p_1)
+    
+    This is a shifted logistic equation!
+    
+    Potential: f(φ) = φ + exp(φ)
+    where φ = θ_1 - log(Z_fixed)
+    
+    η_1 = (f(0) - f(φ_start)) / n
+        = {eta_1_analytical:.6f}
+    
+    Result: p_1 = {probs_analytical[-1, 1]:.4f} ≈ 0.5 ✓
+    """
+    
+    ax.text(0.02, 0.5, explanation, transform=ax.transAxes, fontsize=9,
+            verticalalignment='center', fontfamily='monospace',
+            bbox=dict(boxstyle='round', facecolor='lightgreen', alpha=0.8))
+    
+    plt.tight_layout()
+    plt.savefig('toy/toy_multiclass_per_param_lr.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    print("Visualization saved to toy/toy_multiclass_per_param_lr.png")
+    
+    # ===== Summary =====
+    print()
+    print("=" * 70)
+    print("CONCLUSIONS: Per-Parameter LRs")
+    print("=" * 70)
+    print()
+    print("1. PER-PARAM LR ≠ LOSS WEIGHTING:")
+    print("   • Loss weighting: all params share the target-dependent weight")
+    print("   • Per-param LR: each param has independent control")
+    print()
+    print("2. FREEZING θ DOESN'T PRESERVE p:")
+    print("   • Softmax normalization couples everything")
+    print("   • Even frozen params see probability changes")
+    print()
+    print("3. ANALYTICAL SOLUTION EXISTS (special case):")
+    print("   • If we only tune η_1 and freeze others:")
+    print("   • Reduces to shifted logistic equation")
+    print("   • Can derive exact η_1 using potential f(φ) = φ + exp(φ)")
+    print()
+    print("4. PRACTICAL IMPLICATION:")
+    print("   • Per-param LRs give more flexibility")
+    print("   • But don't fundamentally solve the coupling problem")
+    print("   • The 'only tune target class' strategy admits analytical solution!")
+
+
 if __name__ == "__main__":
     main()
+    run_per_param_lr_analysis()
 
