@@ -490,11 +490,13 @@ def run_experiment():
     configs = [
         ('Simple (const)', SimpleMLP, False, None),
         ('Simple (emp-avg)', SimpleMLP, True, 'avg'),
-        ('Simple (emp-min)', SimpleMLP, True, 'min'),
         ('Simple (emp-weighted)', SimpleMLP, True, 'weighted'),
         ('BatchNorm (const)', MLPWithBatchNorm, False, None),
         ('BatchNorm (emp-avg)', MLPWithBatchNorm, True, 'avg'),
         ('BatchNorm (emp-weighted)', MLPWithBatchNorm, True, 'weighted'),
+        ('LayerNorm (const)', MLPWithLayerNorm, False, None),
+        ('LayerNorm (emp-avg)', MLPWithLayerNorm, True, 'avg'),
+        ('LayerNorm (emp-weighted)', MLPWithLayerNorm, True, 'weighted'),
     ]
     
     results = {}
@@ -525,7 +527,7 @@ def run_experiment():
     print("="*70)
     
     joint_results = {}
-    for name, model_class in [('Simple', SimpleMLP), ('BatchNorm', MLPWithBatchNorm)]:
+    for name, model_class in [('Simple', SimpleMLP), ('BatchNorm', MLPWithBatchNorm), ('LayerNorm', MLPWithLayerNorm)]:
         print(f"\n  {name}...")
         joint_accs = train_joint(
             tasks, device, lr=base_lr, epochs=epochs_per_task*5, 
@@ -538,23 +540,25 @@ def run_experiment():
     # Visualization
     # ========================================================================
     
-    fig, axes = plt.subplots(2, 3, figsize=(16, 10))
+    fig, axes = plt.subplots(3, 3, figsize=(16, 14))
     
     task_colors = plt.cm.tab10(np.arange(5))
     config_colors = {
         'Simple (const)': '#1f77b4',
         'Simple (emp-avg)': '#1f77b4',
-        'Simple (emp-min)': '#1f77b4',
         'Simple (emp-weighted)': '#1f77b4',
         'BatchNorm (const)': '#ff7f0e',
         'BatchNorm (emp-avg)': '#ff7f0e',
         'BatchNorm (emp-weighted)': '#ff7f0e',
+        'LayerNorm (const)': '#2ca02c',
+        'LayerNorm (emp-avg)': '#2ca02c',
+        'LayerNorm (emp-weighted)': '#2ca02c',
     }
+    linestyles = ['-', '--', ':']
     
     # Plot 1: Simple MLP forgetting curves
     ax = axes[0, 0]
     simple_configs = ['Simple (const)', 'Simple (emp-avg)', 'Simple (emp-weighted)']
-    linestyles = ['-', '--', ':']
     
     for cfg_idx, cfg in enumerate(simple_configs):
         if cfg not in results:
@@ -604,32 +608,59 @@ def run_experiment():
     ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3)
     
-    # Plot 3: LR schedules
+    # Plot 3: LayerNorm forgetting curves
     ax = axes[0, 2]
+    ln_configs = ['LayerNorm (const)', 'LayerNorm (emp-avg)', 'LayerNorm (emp-weighted)']
+    
+    for cfg_idx, cfg in enumerate(ln_configs):
+        if cfg not in results:
+            continue
+        result = results[cfg]
+        for task_idx in range(5):
+            x_vals = []
+            accs = []
+            for after_task in range(task_idx, 5):
+                x_vals.append(after_task + 1)
+                accs.append(result.task_accs_history[after_task][task_idx])
+            label = f'T{task_idx+1}' if cfg_idx == 0 else None
+            ax.plot(x_vals, [a*100 for a in accs], linestyles[cfg_idx], 
+                   color=task_colors[task_idx], linewidth=2, 
+                   label=label, alpha=0.8)
+    
+    ax.set_xlabel('After Training on Task #')
+    ax.set_ylabel('Accuracy (%)')
+    ax.set_title('LayerNorm: const(-) / emp-avg(--) / emp-wt(:)')
+    ax.legend(fontsize=8, loc='lower left')
+    ax.set_ylim(0, 105)
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 4: LR schedules
+    ax = axes[1, 0]
     for name, result in results.items():
         if 'emp' in name and result.lrs_used:
-            marker = 'o' if 'Simple' in name else 's'
-            linestyle = '--' if 'avg' in name else (':' if 'weighted' in name else '-.')
+            marker = 'o' if 'Simple' in name else ('s' if 'BatchNorm' in name else '^')
+            linestyle = '--' if 'avg' in name else ':'
             ax.plot(range(1, 6), result.lrs_used, marker=marker, linestyle=linestyle,
                    label=name, color=config_colors.get(name, 'gray'), 
-                   linewidth=2, markersize=6)
+                   linewidth=2, markersize=5, alpha=0.8)
     ax.axhline(y=base_lr, color='gray', linestyle='-', linewidth=2, label='Base LR')
     ax.set_xlabel('Task #')
     ax.set_ylabel('Learning Rate')
     ax.set_title('Empirically Selected LRs')
-    ax.legend(fontsize=7)
+    ax.legend(fontsize=5, loc='upper right', ncol=2)
     ax.set_yscale('log')
     ax.grid(True, alpha=0.3)
     
-    # Plot 4: LR search landscape example (for one task)
-    ax = axes[1, 0]
-    # Pick a result that has search results
+    # Plot 5: LR search landscape example (for one task)
+    ax = axes[1, 1]
+    # Pick a result that has search results (one per model type)
     for name, result in results.items():
-        if result.lr_search_results and result.lr_search_results[1] is not None:
+        if 'emp-weighted' in name and result.lr_search_results and result.lr_search_results[1] is not None:
             sr = result.lr_search_results[1]  # Task 2 search
             ax.semilogx(sr.all_lrs, sr.all_scores, 'o-', 
-                       label=name, color=config_colors.get(name, 'gray'),
-                       linewidth=2, markersize=6)
+                       label=name.replace(' (emp-weighted)', ''), 
+                       color=config_colors.get(name, 'gray'),
+                       linewidth=2, markersize=5)
             ax.axvline(x=sr.best_lr, color=config_colors.get(name, 'gray'),
                       linestyle='--', alpha=0.5)
     ax.axvline(x=base_lr, color='gray', linestyle='-', alpha=0.3, label='Base LR')
@@ -639,31 +670,32 @@ def run_experiment():
     ax.legend(fontsize=7)
     ax.grid(True, alpha=0.3)
     
-    # Plot 5: Per-task accuracy breakdown for best config
-    ax = axes[1, 1]
-    bar_width = 0.15
+    # Plot 6: Per-task accuracy breakdown
+    ax = axes[1, 2]
+    bar_width = 0.12
     x = np.arange(5)
     
     configs_to_show = ['Simple (const)', 'Simple (emp-weighted)', 
-                       'BatchNorm (const)', 'BatchNorm (emp-weighted)']
+                       'BatchNorm (const)', 'BatchNorm (emp-weighted)',
+                       'LayerNorm (const)', 'LayerNorm (emp-weighted)']
     for i, cfg in enumerate(configs_to_show):
         if cfg in results:
             accs = [a * 100 for a in results[cfg].final_task_accs]
             ax.bar(x + i * bar_width, accs, bar_width, 
-                  label=cfg, color=config_colors.get(cfg, 'gray'),
-                  alpha=0.6 if 'const' in cfg else 0.9)
+                  label=cfg.replace(' (', '\n('), color=config_colors.get(cfg, 'gray'),
+                  alpha=0.5 if 'const' in cfg else 0.9)
     
     ax.set_xlabel('Task')
     ax.set_ylabel('Final Accuracy (%)')
     ax.set_title('Per-Task Final Accuracy')
-    ax.set_xticks(x + bar_width * 1.5)
+    ax.set_xticks(x + bar_width * 2.5)
     ax.set_xticklabels([f'T{i+1}' for i in range(5)])
-    ax.legend(fontsize=7)
+    ax.legend(fontsize=5, loc='upper right', ncol=2)
     ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3, axis='y')
     
-    # Plot 6: Summary bar chart
-    ax = axes[1, 2]
+    # Plot 7: Summary bar chart
+    ax = axes[2, 0]
     
     names = list(results.keys())
     avg_accs = [r.final_avg_acc * 100 for r in results.values()]
@@ -684,13 +716,45 @@ def run_experiment():
         ax.axhline(y=np.mean(joint_results['BatchNorm'])*100, 
                    color=config_colors['BatchNorm (const)'], linestyle='--', linewidth=2,
                    label=f'BN Joint ({np.mean(joint_results["BatchNorm"])*100:.1f}%)')
+    if 'LayerNorm' in joint_results:
+        ax.axhline(y=np.mean(joint_results['LayerNorm'])*100, 
+                   color=config_colors['LayerNorm (const)'], linestyle='--', linewidth=2,
+                   label=f'LN Joint ({np.mean(joint_results["LayerNorm"])*100:.1f}%)')
     
     ax.set_xticks(x_pos)
-    ax.set_xticklabels([n.replace(' (', '\n(') for n in names], fontsize=6, rotation=45, ha='right')
+    ax.set_xticklabels([n.replace(' (', '\n(') for n in names], fontsize=5, rotation=45, ha='right')
     ax.set_ylabel('Average Accuracy (%)')
-    ax.set_title('Summary Comparison')
+    ax.set_title('Summary: Average Accuracy')
     ax.set_ylim(0, 105)
-    ax.legend(fontsize=6, loc='upper right')
+    ax.legend(fontsize=5, loc='upper right')
+    ax.grid(True, alpha=0.3, axis='y')
+    
+    # Plot 8: T1 retention comparison
+    ax = axes[2, 1]
+    t1_accs = [r.final_task_accs[0] * 100 for r in results.values()]
+    bars = ax.bar(x_pos, t1_accs, color=bar_colors, alpha=0.7)
+    for bar, alpha in zip(bars, alphas):
+        bar.set_alpha(alpha)
+    
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels([n.replace(' (', '\n(') for n in names], fontsize=5, rotation=45, ha='right')
+    ax.set_ylabel('Task 1 Accuracy (%)')
+    ax.set_title('Retention of First Task')
+    ax.set_ylim(0, 105)
+    ax.grid(True, alpha=0.3, axis='y')
+    
+    # Plot 9: T5 (newest task) comparison
+    ax = axes[2, 2]
+    t5_accs = [r.final_task_accs[4] * 100 for r in results.values()]
+    bars = ax.bar(x_pos, t5_accs, color=bar_colors, alpha=0.7)
+    for bar, alpha in zip(bars, alphas):
+        bar.set_alpha(alpha)
+    
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels([n.replace(' (', '\n(') for n in names], fontsize=5, rotation=45, ha='right')
+    ax.set_ylabel('Task 5 Accuracy (%)')
+    ax.set_title('Performance on Newest Task')
+    ax.set_ylim(0, 105)
     ax.grid(True, alpha=0.3, axis='y')
     
     for bar, val in zip(bars, avg_accs):
@@ -736,6 +800,8 @@ def run_experiment():
     emp_simple = results.get('Simple (emp-weighted)')
     const_bn = results.get('BatchNorm (const)')
     emp_bn = results.get('BatchNorm (emp-weighted)')
+    const_ln = results.get('LayerNorm (const)')
+    emp_ln = results.get('LayerNorm (emp-weighted)')
     
     if const_simple and emp_simple:
         diff_simple = (emp_simple.final_avg_acc - const_simple.final_avg_acc) * 100
@@ -753,15 +819,22 @@ def run_experiment():
         print(f"   T1 retention: const={const_bn.final_task_accs[0]*100:.1f}%, "
               f"emp={emp_bn.final_task_accs[0]*100:.1f}%")
     
+    if const_ln and emp_ln:
+        diff_ln = (emp_ln.final_avg_acc - const_ln.final_avg_acc) * 100
+        print(f"\n3. LAYERNORM:")
+        print(f"   Constant LR: {const_ln.final_avg_acc*100:.1f}%")
+        print(f"   Empirical:   {emp_ln.final_avg_acc*100:.1f}% ({diff_ln:+.1f}%)")
+        print(f"   T1 retention: const={const_ln.final_task_accs[0]*100:.1f}%, "
+              f"emp={emp_ln.final_task_accs[0]*100:.1f}%")
+    
     print(f"""
-3. EMPIRICAL SEARCH APPROACH:
+4. EMPIRICAL SEARCH APPROACH:
    - Uses validation data to find LR that balances old/new tasks
    - More expensive than formula-based (probes {n_lr_candidates} LRs per task)
    - But more accurate for multiclass (no closed-form formula exists)
    
-4. OBJECTIVES COMPARED:
+5. OBJECTIVES COMPARED:
    - 'avg': Maximize average accuracy across tasks
-   - 'min': Maximize minimum (prevents any task from crashing)
    - 'weighted': Weight old tasks proportionally (prevents forgetting)
 """)
 
