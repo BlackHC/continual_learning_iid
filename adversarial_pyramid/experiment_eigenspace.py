@@ -161,6 +161,59 @@ class MNISTEigenspace:
         # Normalize so weights sum to n_components
         weights = weights / weights.mean()
         return weights
+    
+    def clip_to_valid_image(
+        self,
+        coefficients: torch.Tensor,
+        min_val: float = -2.5,
+        max_val: float = 2.5,
+    ) -> torch.Tensor:
+        """
+        Project coefficients so the reconstructed image has valid pixel values.
+        
+        Process:
+        1. Reconstruct image from coefficients
+        2. Clip pixel values to valid range (in normalized MNIST space)
+        3. Project clipped image back to eigenspace
+        
+        Note: The clipped image may not be exactly representable in the
+        eigenspace (since we only keep n_components), so there may be
+        some residual. This is effectively projecting onto the intersection
+        of the eigenspace and the valid pixel hypercube.
+        
+        Args:
+            coefficients: [batch, n_components] eigenspace coefficients
+            min_val: Minimum valid pixel value (normalized space, ~-0.4 for MNIST)
+            max_val: Maximum valid pixel value (normalized space, ~2.8 for MNIST)
+        
+        Returns:
+            clipped_coefficients: [batch, n_components] projected coefficients
+        """
+        # Reconstruct image
+        image = self.from_eigenspace(coefficients)  # [batch, 1, 28, 28]
+        
+        # Clip to valid range
+        image_clipped = torch.clamp(image, min_val, max_val)
+        
+        # Project back to eigenspace
+        clipped_coefficients = self.to_eigenspace(image_clipped)
+        
+        return clipped_coefficients
+    
+    def get_valid_pixel_bounds(self) -> tuple[float, float]:
+        """
+        Get the valid pixel value bounds in normalized MNIST space.
+        
+        MNIST normalization: (x - 0.1307) / 0.3081
+        So pixel 0 -> -0.4242, pixel 1 -> 2.8215
+        
+        Returns:
+            (min_val, max_val) in normalized space
+        """
+        # For normalized MNIST: mean=0.1307, std=0.3081
+        min_val = (0.0 - 0.1307) / 0.3081  # ~-0.424
+        max_val = (1.0 - 0.1307) / 0.3081  # ~2.821
+        return min_val, max_val
 
 
 # =============================================================================
@@ -187,10 +240,11 @@ def generate_prototype_eigenspace(
     eigenspace: MNISTEigenspace,
     target_class: int,
     num_steps: int = 500,
-    lr: float = 0.1,
+    lr: float = 0.01,
     eigenvalue_reg: float = 0.01,
     eigenvalue_mode: str = 'sqrt',
     optimizer_type: str = 'adam',
+    clip_pixels: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Generate prototype by optimizing eigenspace coefficients.
@@ -207,6 +261,7 @@ def generate_prototype_eigenspace(
         eigenvalue_reg: Base regularization strength
         eigenvalue_mode: How to weight by eigenvalues ('sqrt', 'linear', 'log', 'uniform')
         optimizer_type: 'sgd' or 'adam'
+        clip_pixels: If True, project coefficients to ensure valid pixel values
     
     Returns:
         image: Generated image [1, 28, 28]
@@ -215,8 +270,17 @@ def generate_prototype_eigenspace(
     model.eval()
     device = eigenspace.device
     
-    # Initialize coefficients (in eigenspace)
-    coefficients = nn.Parameter(torch.zeros(1, eigenspace.n_components, device=device))
+    # Get valid pixel bounds for clipping
+    min_val, max_val = eigenspace.get_valid_pixel_bounds()
+    
+    # Initialize coefficients with random values scaled by sqrt(eigenvalue)
+    # Zero init = mean image, which tends to be classified as 8
+    # Scale by eigenvalues so initialization has appropriate energy in each direction
+    eig_scale = torch.sqrt(eigenspace.eigenvalues)
+    init_coeffs = torch.randn(1, eigenspace.n_components, device=device) * eig_scale * 0.5
+    if clip_pixels:
+        init_coeffs = eigenspace.clip_to_valid_image(init_coeffs, min_val=min_val, max_val=max_val)
+    coefficients = nn.Parameter(init_coeffs)
     target = torch.tensor([target_class], device=device)
     
     # Eigenvalue-based weights for regularization
@@ -244,6 +308,13 @@ def generate_prototype_eigenspace(
         
         loss.backward()
         optimizer.step()
+        
+        # Project coefficients to ensure valid pixel values
+        if clip_pixels:
+            with torch.no_grad():
+                coefficients.data = eigenspace.clip_to_valid_image(
+                    coefficients.data, min_val=min_val, max_val=max_val
+                )
     
     # Final reconstruction
     with torch.no_grad():
@@ -257,10 +328,11 @@ def generate_prototype_eigenspace_multiscale(
     eigenspace: MNISTEigenspace,
     target_class: int,
     num_steps: int = 500,
-    lr: float = 0.1,
+    lr: float = 0.01,
     eigenvalue_reg: float = 0.01,
     n_scales: int = 4,
     optimizer_type: str = 'adam',
+    clip_pixels: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Generate prototype using coarse-to-fine in eigenspace.
@@ -277,6 +349,7 @@ def generate_prototype_eigenspace_multiscale(
         eigenvalue_reg: Regularization strength
         n_scales: Number of coarse-to-fine stages
         optimizer_type: 'sgd' or 'adam'
+        clip_pixels: If True, project coefficients to ensure valid pixel values
     
     Returns:
         image: Generated image [1, 28, 28]
@@ -288,13 +361,20 @@ def generate_prototype_eigenspace_multiscale(
     n_components = eigenspace.n_components
     steps_per_scale = num_steps // n_scales
     
+    # Get valid pixel bounds for clipping
+    min_val, max_val = eigenspace.get_valid_pixel_bounds()
+    
     # Define component subsets for each scale
     # e.g., [10, 25, 50, 100] for 4 scales with 100 total components
     scale_sizes = [max(50, n_components * (i + 1) // n_scales) for i in range(n_scales)]
     scale_sizes[-1] = n_components  # Ensure last scale uses all
     
-    # Initialize all coefficients
-    coefficients = nn.Parameter(torch.zeros(1, n_components, device=device))
+    # Initialize with eigenvalue-scaled random values (zero = mean image = bad starting point)
+    eig_scale = torch.sqrt(eigenspace.eigenvalues)
+    init_coeffs = torch.randn(1, n_components, device=device) * eig_scale * 0.5
+    if clip_pixels:
+        init_coeffs = eigenspace.clip_to_valid_image(init_coeffs, min_val=min_val, max_val=max_val)
+    coefficients = nn.Parameter(init_coeffs)
     target = torch.tensor([target_class], device=device)
     
     # Regularization weights
@@ -329,6 +409,15 @@ def generate_prototype_eigenspace_multiscale(
                 coefficients.grad *= mask
             
             optimizer.step()
+            
+            # Project coefficients to ensure valid pixel values
+            if clip_pixels:
+                with torch.no_grad():
+                    clipped = eigenspace.clip_to_valid_image(
+                        coefficients.data, min_val=min_val, max_val=max_val
+                    )
+                    # Only update active components
+                    coefficients.data = coefficients.data * (1 - mask) + clipped * mask
     
     # Final reconstruction with all components
     with torch.no_grad():
@@ -342,10 +431,11 @@ def generate_prototype_eigenspace_weighted_init(
     eigenspace: MNISTEigenspace,
     target_class: int,
     num_steps: int = 500,
-    lr: float = 0.1,
+    lr: float = 0.01,
     eigenvalue_reg: float = 0.01,
     init_scale: float = 1.0,
     optimizer_type: str = 'adam',
+    clip_pixels: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Generate prototype with eigenvalue-weighted initialization.
@@ -362,6 +452,7 @@ def generate_prototype_eigenspace_weighted_init(
         eigenvalue_reg: Regularization strength
         init_scale: Overall scale for initialization
         optimizer_type: 'sgd' or 'adam'
+        clip_pixels: If True, project coefficients to ensure valid pixel values
     
     Returns:
         image: Generated image [1, 28, 28]
@@ -370,11 +461,18 @@ def generate_prototype_eigenspace_weighted_init(
     model.eval()
     device = eigenspace.device
     
+    # Get valid pixel bounds for clipping
+    min_val, max_val = eigenspace.get_valid_pixel_bounds()
+    
     # Initialize with eigenvalue-weighted random values
     # Higher eigenvalue components get larger initial values
     eig_weights = eigenspace.get_eigenvalue_weights(mode='sqrt')
     init_coeffs = torch.randn(1, eigenspace.n_components, device=device)
     init_coeffs = init_coeffs * eig_weights * init_scale
+    
+    # Clip initial coefficients to valid range
+    if clip_pixels:
+        init_coeffs = eigenspace.clip_to_valid_image(init_coeffs, min_val=min_val, max_val=max_val)
     
     coefficients = nn.Parameter(init_coeffs)
     target = torch.tensor([target_class], device=device)
@@ -397,6 +495,13 @@ def generate_prototype_eigenspace_weighted_init(
         
         loss.backward()
         optimizer.step()
+        
+        # Project coefficients to ensure valid pixel values
+        if clip_pixels:
+            with torch.no_grad():
+                coefficients.data = eigenspace.clip_to_valid_image(
+                    coefficients.data, min_val=min_val, max_val=max_val
+                )
     
     with torch.no_grad():
         final_image = eigenspace.from_eigenspace(coefficients)
@@ -596,7 +701,7 @@ def run_eigenspace_experiment(
         for cls in range(10):
             img, coef = generate_prototype_eigenspace(
                 model, eigenspace, cls, num_steps=num_steps,
-                lr=0.1, eigenvalue_reg=0.01, optimizer_type='adam'
+                lr=0.01, eigenvalue_reg=0.01, optimizer_type='adam'
             )
             protos.append(img)
             coeffs.append(coef)
@@ -613,7 +718,7 @@ def run_eigenspace_experiment(
         for cls in range(10):
             img, coef = generate_prototype_eigenspace_weighted_init(
                 model, eigenspace, cls, num_steps=num_steps,
-                lr=0.1, eigenvalue_reg=0.01, init_scale=1.0, optimizer_type='adam'
+                lr=0.01, eigenvalue_reg=0.01, init_scale=1.0, optimizer_type='adam'
             )
             protos.append(img)
             coeffs.append(coef)
@@ -630,7 +735,7 @@ def run_eigenspace_experiment(
         for cls in range(10):
             img, coef = generate_prototype_eigenspace_multiscale(
                 model, eigenspace, cls, num_steps=num_steps,
-                lr=0.1, eigenvalue_reg=0.01, n_scales=n_components, optimizer_type='adam'
+                lr=0.01, eigenvalue_reg=0.01, n_scales=n_components, optimizer_type='adam'
             )
             protos.append(img)
             coeffs.append(coef)
@@ -648,7 +753,7 @@ def run_eigenspace_experiment(
             for cls in range(10):
                 img, coef = generate_prototype_eigenspace(
                     model, eigenspace, cls, num_steps=num_steps,
-                    lr=0.1, eigenvalue_reg=0.01, eigenvalue_mode=mode,
+                    lr=0.01, eigenvalue_reg=0.01, eigenvalue_mode=mode,
                     optimizer_type='adam'
                 )
                 protos.append(img)
