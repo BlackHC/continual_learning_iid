@@ -32,6 +32,14 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets, transforms
 
+# Optional wandb import
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+    wandb = None
+
 
 # =============================================================================
 # Unified ResNet for both MNIST and CIFAR-10
@@ -273,6 +281,11 @@ class ExperimentConfig:
     # Output
     output_dir: Path = field(default_factory=lambda: Path(__file__).parent)
     
+    # Logging
+    use_wandb: bool = True
+    wandb_project: str = "continual-learning"
+    wandb_entity: Optional[str] = None
+    
     @property
     def total_epochs(self) -> int:
         """Total number of epochs in the experiment."""
@@ -334,6 +347,7 @@ def run_experiment_with_optimizer(
     config: ExperimentConfig,
     device: torch.device,
     verbose: bool = True,
+    wandb_run: Optional["wandb.sdk.wandb_run.Run"] = None,
 ) -> TrainingHistory:
     """
     Run the plasticity collapse experiment with a specific optimizer.
@@ -343,6 +357,7 @@ def run_experiment_with_optimizer(
         config: Experiment configuration
         device: Torch device
         verbose: Print progress
+        wandb_run: Optional wandb run for logging
     
     Returns:
         Training history
@@ -409,6 +424,13 @@ def run_experiment_with_optimizer(
         cifar_acc=cifar_acc_0,
         loss=float('nan'),  # No training loss yet
     )
+    if wandb_run is not None:
+        wandb_run.log({
+            f"{optimizer_name}/epoch": 0,
+            f"{optimizer_name}/mnist_accuracy": mnist_acc_0,
+            f"{optimizer_name}/cifar10_accuracy": cifar_acc_0,
+            f"{optimizer_name}/permutation_id": current_perm_id,
+        })
     if verbose:
         print(f"Epoch 0 (init): MNIST={mnist_acc_0*100:.1f}%, CIFAR={cifar_acc_0*100:.1f}%")
     
@@ -462,6 +484,17 @@ def run_experiment_with_optimizer(
                     cifar_acc=cifar_acc,
                     loss=loss,
                 )
+                
+                # Log to wandb
+                if wandb_run is not None:
+                    wandb_run.log({
+                        f"{optimizer_name}/epoch": global_epoch,
+                        f"{optimizer_name}/train_loss": loss,
+                        f"{optimizer_name}/mnist_accuracy": mnist_acc,
+                        f"{optimizer_name}/cifar10_accuracy": cifar_acc,
+                        f"{optimizer_name}/dataset_trained": 0 if is_mnist else 1,
+                        f"{optimizer_name}/permutation_id": current_perm_id,
+                    })
                 
                 if verbose:
                     print(f"    Epoch {global_epoch}: loss={loss:.4f}, "
@@ -741,26 +774,64 @@ def run_full_experiment(
           f"K={config.n_switches_per_permutation} switches/permutation, "
           f"M={config.n_permutation_cycles} permutation cycles")
     
+    # Initialize wandb if enabled
+    wandb_run = None
+    if config.use_wandb:
+        if not WANDB_AVAILABLE:
+            print("Warning: wandb not installed. Install with 'pip install wandb' to enable logging.")
+        else:
+            wandb_run = wandb.init(
+                project=config.wandb_project,
+                entity=config.wandb_entity,
+                config={
+                    "n_epochs_per_switch": config.n_epochs_per_switch,
+                    "n_switches_per_permutation": config.n_switches_per_permutation,
+                    "n_permutation_cycles": config.n_permutation_cycles,
+                    "total_epochs": config.total_epochs,
+                    "batch_size": config.batch_size,
+                    "lr_sgd": config.lr_sgd,
+                    "lr_adam": config.lr_adam,
+                    "momentum": config.momentum,
+                    "weight_decay": config.weight_decay,
+                    "num_classes": config.num_classes,
+                },
+            )
+            print(f"Wandb run initialized: {wandb_run.url}")
+    
     # Run with both optimizers
     histories = {}
     
     for opt_name in ['sgd', 'adam']:
-        history = run_experiment_with_optimizer(opt_name, config, device, verbose=verbose)
+        history = run_experiment_with_optimizer(
+            opt_name, config, device, verbose=verbose, wandb_run=wandb_run
+        )
         histories[opt_name] = history
     
     # Visualize results
     print("\n" + "="*60)
     print("Creating visualizations...")
     
+    results_path = config.output_dir / 'plasticity_collapse_results.png'
+    analysis_path = config.output_dir / 'plasticity_analysis.png'
+    
     visualize_results(
         histories, config,
-        save_path=config.output_dir / 'plasticity_collapse_results.png'
+        save_path=results_path
     )
     
     visualize_plasticity_analysis(
         histories, config,
-        save_path=config.output_dir / 'plasticity_analysis.png'
+        save_path=analysis_path
     )
+    
+    # Log images to wandb
+    if wandb_run is not None:
+        wandb_run.log({
+            "results_plot": wandb.Image(str(results_path)),
+            "analysis_plot": wandb.Image(str(analysis_path)),
+        })
+        wandb_run.finish()
+        print("Wandb run finished and images logged.")
     
     print("\n" + "="*60)
     print("Experiment complete!")
@@ -809,6 +880,18 @@ def main():
         '-q', '--quiet', action='store_true',
         help='Suppress per-epoch output'
     )
+    parser.add_argument(
+        '--no-wandb', action='store_true',
+        help='Disable wandb logging'
+    )
+    parser.add_argument(
+        '--wandb-project', type=str, default='plasticity-collapse',
+        help='Wandb project name (default: plasticity-collapse)'
+    )
+    parser.add_argument(
+        '--wandb-entity', type=str, default=None,
+        help='Wandb entity/team name (default: None, uses default entity)'
+    )
     
     args = parser.parse_args()
     
@@ -820,6 +903,9 @@ def main():
         lr_sgd=args.lr_sgd,
         lr_adam=args.lr_adam,
         output_dir=Path(args.output_dir),
+        use_wandb=not args.no_wandb,
+        wandb_project=args.wandb_project,
+        wandb_entity=args.wandb_entity,
     )
     
     run_full_experiment(config, verbose=not args.quiet)
