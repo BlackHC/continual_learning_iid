@@ -1,0 +1,5 @@
+[default]
+entity = blackhc
+project = continual-learning
+base_url = https://api.wandb.ai
+
