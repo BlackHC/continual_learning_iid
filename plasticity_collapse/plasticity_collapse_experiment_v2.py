@@ -1073,15 +1073,15 @@ def main():
     import argparse
     
     parser = argparse.ArgumentParser(description='Plasticity Collapse V2 (Speedrun)')
-    parser.add_argument('-n', '--epochs-per-switch', type=int, default=5)
-    parser.add_argument('-k', '--switches-per-permutation', type=int, default=4)
-    parser.add_argument('-m', '--permutation-cycles', type=int, default=3)
+    parser.add_argument('-n', '--epochs-per-switch', type=int, default=20)
+    parser.add_argument('-k', '--switches-per-permutation', type=int, default=2)
+    parser.add_argument('-m', '--permutation-cycles', type=int, default=2)
     parser.add_argument('--batch-size', type=int, default=512)
     parser.add_argument('--lr-sgd', type=float, default=0.1)
     parser.add_argument('--lr-adam', type=float, default=0.001)
     parser.add_argument('--lr-muon', type=float, default=0.02)
     parser.add_argument('--optimizers', type=str, nargs='+',
-                        default=['sgd', 'adam', 'muon'],
+                        default=['sgd', 'muon'],
                         choices=['sgd', 'adam', 'muon'])
     parser.add_argument('--no-whitening', action='store_true')
     parser.add_argument('--no-augmentation', action='store_true')
