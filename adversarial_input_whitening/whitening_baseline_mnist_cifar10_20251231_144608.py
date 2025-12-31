@@ -12,7 +12,6 @@ For both MNIST and CIFAR10 datasets. No adversarial techniques are used.
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-import re
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -595,13 +594,6 @@ def verify_prototypes(
 # Visualization
 # =============================================================================
 
-def get_datetime_prefix() -> str:
-    """Extract datetime prefix from experiment filename."""
-    experiment_file = Path(__file__).stem  # Gets filename without .py extension
-    datetime_match = re.search(r'(\d{8}_\d{6})$', experiment_file)
-    return datetime_match.group(1) if datetime_match else "unknown"
-
-
 def visualize_comparison(
     prototypes_standard: list[torch.Tensor],
     prototypes_whitened: list[torch.Tensor],
@@ -610,7 +602,7 @@ def visualize_comparison(
     output_dir: Path,
 ) -> Path:
     """Visualize comparison between standard and whitened prototypes."""
-    datetime_prefix = get_datetime_prefix()
+    experiment_basename = Path(__file__).stem
     n_classes = 10
     
     fig, axes = plt.subplots(2, n_classes, figsize=(14, 3))
@@ -672,7 +664,7 @@ def visualize_comparison(
     
     plt.subplots_adjust(left=0.12, wspace=0.05, hspace=0.15)
     
-    plot_path = output_dir / f'{datetime_prefix}_whitening_comparison_{dataset}_{model_name}.png'
+    plot_path = output_dir / f'{experiment_basename}_whitening_comparison_{dataset}_{model_name}.png'
     plt.savefig(plot_path, dpi=150, bbox_inches='tight')
     print(f"Saved: {plot_path}")
     plt.close()
