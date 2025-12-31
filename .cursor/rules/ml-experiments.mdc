@@ -1,6 +1,5 @@
 ---
-globs:
-alwaysApply: false
+alwaysApply: true
 ---
 # ML Experiment Guidelines
 
@@ -65,10 +64,12 @@ if config.use_wandb and WANDB_AVAILABLE:
     wandb_run = wandb.init(
         project=config.wandb_project,
         entity=config.wandb_entity,
+        tags=['experiment_name'],  # Tag with experiment name for easy filtering
         config={...},  # Log all hyperparameters
     )
     print(f"Wandb run: {wandb_run.url}")
 ```
+- Always tag wandb runs with the experiment name (hardcoded) for easy filtering and organization
 
 ### Wandb Logging
 - Log metrics during training: `wandb_run.log({"metric_name": value})`
@@ -276,7 +277,13 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
     # Initialize wandb
     wandb_run = None
     if config.use_wandb and WANDB_AVAILABLE:
-        wandb_run = wandb.init(...)
+        wandb_run = wandb.init(
+            project=config.wandb_project,
+            entity=config.wandb_entity,
+            tags=['experiment_name'],  # Tag with experiment name
+            config={...},  # Log all hyperparameters
+        )
+        print(f"Wandb run: {wandb_run.url}")
     
     # Run experiment
     # ...
