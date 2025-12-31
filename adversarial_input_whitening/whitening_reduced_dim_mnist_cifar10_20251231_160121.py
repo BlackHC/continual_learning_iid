@@ -638,13 +638,7 @@ def generate_prototype(
     for _ in range(num_steps):
         optimizer.zero_grad()
         
-        # If model was trained on whitened data, feed it whitened data
-        if whitening_transform is not None:
-            x_input = x
-        else:
-            x_input = x
-        
-        logits = model(x_input)
+        logits = model(x)
         loss = F.cross_entropy(logits, target) + l2_reg * (x ** 2).sum()
         loss.backward()
         optimizer.step()
@@ -748,7 +742,6 @@ def visualize_eigenvalue_curve(
 
 def visualize_comparison(
     prototypes_standard: list[torch.Tensor],
-    prototypes_whitened: list[torch.Tensor],
     prototypes_reduced: list[torch.Tensor],
     dataset: str,
     model_name: str,
@@ -758,7 +751,7 @@ def visualize_comparison(
     experiment_basename = Path(__file__).stem
     n_classes = 10
     
-    fig, axes = plt.subplots(3, n_classes, figsize=(14, 4.5))
+    fig, axes = plt.subplots(2, n_classes, figsize=(14, 4.5))
     fig.suptitle(
         f'{dataset.upper()} Prototypes: Standard vs Whitened vs Reduced-Dim ({model_name.upper()})',
         fontsize=14, fontweight='bold', y=0.98
@@ -790,32 +783,9 @@ def visualize_comparison(
                    fontsize=10, ha='right', va='center', fontweight='bold')
         ax.set_title(f'{col}', fontsize=9)
     
-    # Whitened row
-    for col in range(n_classes):
-        ax = axes[1, col]
-        img = prototypes_whitened[col]
-        
-        if img.dim() == 2:
-            img = img.unsqueeze(0).unsqueeze(0)
-        elif img.dim() == 3:
-            img = img.unsqueeze(0)
-        
-        img_display = unnormalize_fn(img).clamp(0, 1)
-        if dataset == 'mnist':
-            img_display = img_display.squeeze().cpu().numpy()
-            ax.imshow(img_display, cmap='gray', vmin=0, vmax=1)
-        else:
-            img_display = img_display.squeeze().permute(1, 2, 0).cpu().numpy()
-            ax.imshow(img_display, vmin=0, vmax=1)
-        ax.axis('off')
-        
-        if col == 0:
-            ax.text(-0.15, 0.5, 'Whitened', transform=ax.transAxes,
-                   fontsize=10, ha='right', va='center', fontweight='bold')
-    
     # Reduced-dim row
     for col in range(n_classes):
-        ax = axes[2, col]
+        ax = axes[1, col]
         img = prototypes_reduced[col]
         
         if img.dim() == 2:
@@ -1004,15 +974,10 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
             model_reduced, prototypes_reduced, device, whitening_transform
         )
         print(f"  → Verification: {correct_reduced}/10 classified correctly | Predictions: {preds_reduced}")
-        
-        # For comparison, create dummy whitened prototypes (full whitening not implemented here)
-        # In a full comparison, we'd train a full whitening model too
-        prototypes_whitened = prototypes_standard  # Placeholder
-        
+
         # Visualize comparison
         plot_path = visualize_comparison(
             prototypes_standard,
-            prototypes_whitened,
             prototypes_reduced,
             config.dataset,
             model_name,
