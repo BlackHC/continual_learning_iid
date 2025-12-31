@@ -37,3 +37,8 @@
 - Generates prototypes for both conditions to visualize differences
 - Follows ML experiment guidelines with single-file structure and datetime suffix
 
+## Takeaway
+
+Whitening does not help because it uplifts noisy low EV components.
+
+We could use an IB principle to compress the latent to a lower dimension that only keeps the most important components. This should help.
