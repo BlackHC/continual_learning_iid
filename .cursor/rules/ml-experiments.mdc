@@ -80,20 +80,16 @@ if config.use_wandb and WANDB_AVAILABLE:
 
 ### Saving Plots
 - Save all plots in the same directory as the experiment file
-- Use descriptive filenames with datetime prefix matching the experiment file: `{YYYYMMDD_HHMMSS}_{description}.png`
-- Extract the datetime from the experiment filename (format: `{experiment_type}_{description}_{YYYYMMDD_HHMMSS}.py`)
+- Use descriptive filenames with the full experiment basename as prefix: `{experiment_basename}_{description}.png`
 - Use `Path(__file__).parent` to get the experiment directory:
 ```python
 from pathlib import Path
-import re
 
-# Extract datetime from filename (e.g., "experiment_20250115_143022.py" -> "20250115_143022")
-experiment_file = Path(__file__).stem  # Gets filename without .py extension
-datetime_match = re.search(r'(\d{8}_\d{6})$', experiment_file)
-datetime_prefix = datetime_match.group(1) if datetime_match else "unknown"
+# Get experiment basename (filename without .py extension)
+experiment_basename = Path(__file__).stem
 
 output_dir = Path(__file__).parent
-plot_path = output_dir / f'{datetime_prefix}_experiment_results.png'
+plot_path = output_dir / f'{experiment_basename}_experiment_results.png'
 plt.savefig(plot_path, dpi=150, bbox_inches='tight')
 print(f"Saved: {plot_path}")
 plt.close()  # Always close figures to free memory
@@ -243,20 +239,18 @@ def get_device() -> torch.device:
 # Visualization
 # =============================================================================
 
-def get_datetime_prefix() -> str:
-    """Extract datetime prefix from experiment filename."""
-    import re
-    experiment_file = Path(__file__).stem  # Gets filename without .py extension
-    datetime_match = re.search(r'(\d{8}_\d{6})$', experiment_file)
-    return datetime_match.group(1) if datetime_match else "unknown"
-
 def visualize_results(...):
     """Create and save visualization plots."""
-    datetime_prefix = get_datetime_prefix()
     # Create plots
-    # Save to output_dir with datetime prefix: f'{datetime_prefix}_plot_name.png'
+    # Save to output_dir with experiment basename prefix:
+    # {experiment_basename}_plot_name.png
+    experiment_basename = Path(__file__).stem
+    plot_path = output_dir / f'{experiment_basename}_plot_name.png'
+    plt.savefig(plot_path, dpi=150, bbox_inches='tight')
+    print(f"Saved: {plot_path}")
+    plt.close()  # Always close figures to free memory
     # Return paths for wandb upload
-
+    return plot_path
 
 # =============================================================================
 # Main Experiment
