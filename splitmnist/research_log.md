@@ -43,3 +43,43 @@
 
 ---
 
+## 2026-01-01 22:00 - Frozen Embeddings + BCE with LR Adjustment
+
+**File**: `frozen_embeddings_bce_20260101.py`
+
+**Purpose**: Test the hypothesis that BCE pushes old class logits toward 0 (because they see only y=0 targets), and whether the exact LR formula from logistic regression can prevent this.
+
+**Experimental Design**:
+1. Pre-train MNIST network on all data → extract frozen embeddings
+2. Train only the output layer (linear classifiers) with BCE loss
+3. Compare constant LR vs adjusted LR per class using the formula:
+   - For y=0 training: `η = (f(θ*) - f(θ_start)) / n` where `f(θ) = -θ + e^(-θ)`
+
+**Configuration**:
+- Pre-training: 10 epochs, Adam lr=0.01
+- Continual training: 5 epochs per task, SGD lr=0.1
+- Embedding dimension: 200
+
+**Results**:
+| Method | Single-head | Multi-head |
+|--------|-------------|------------|
+| BCE Constant LR | 69.3% | 99.0% |
+| BCE Adjusted LR | **84.1%** | 99.3% |
+| Joint BCE | 97.0% | 99.3% |
+
+**Key Findings**:
+1. **Hypothesis CONFIRMED**: With constant LR, old class logits drift from ~47 to ~10 as they see only y=0 targets
+2. **Adjusted LR WORKS**: Old class logits stay at ~450-460 with adjusted LR (prevents collapse)
+3. **15% improvement**: Adjusted LR goes from 69.3% → 84.1% single-head accuracy
+4. **Remaining gap**: Still 13% below joint training (97.0%), likely due to relative ordering disruption
+
+**Plots**: `frozen_embeddings_bce_20260101_results.png`
+
+**Notes**:
+- The logistic regression LR formula from `toy/toy_1d_logistic_continued_training.py` generalizes to this setting
+- The adjusted logits become very large (400+), which may cause numerical issues
+- Multi-head accuracy is near-perfect (99.3%) for all methods, confirming the problem is output interference
+- Future: normalize logits, or use a more sophisticated target calculation
+
+---
+
