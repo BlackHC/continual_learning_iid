@@ -389,6 +389,50 @@ def train_epoch_bce(model, dataloader, optimizer, device, num_classes=10):
     return total_loss / total, correct / total
 
 
+def train_epoch_bce_task_only(model, dataloader, device, task_classes: list[int], lr: float, num_classes=10):
+    """
+    Train for one epoch with BCE loss, but ONLY update the task's class outputs.
+    
+    Other class outputs are left completely unchanged.
+    This avoids the y=0 target problem for old classes entirely.
+    """
+    model.train()
+    
+    for x, y in dataloader:
+        x, y = x.to(device), y.to(device)
+        
+        # Convert labels to one-hot for BCE (only for task classes)
+        y_onehot = F.one_hot(y, num_classes=num_classes).float()
+        
+        # Forward pass
+        logits = model(x)  # [batch, num_classes]
+        
+        # Compute per-class BCE gradients manually
+        probs = torch.sigmoid(logits)  # [batch, num_classes]
+        
+        # BCE gradient: dL/dlogit = prob - target
+        grad_logits = probs - y_onehot  # [batch, num_classes]
+        
+        # Zero out gradients for non-task classes
+        mask = torch.zeros(num_classes, device=device)
+        for c in task_classes:
+            mask[c] = 1.0
+        grad_logits = grad_logits * mask.unsqueeze(0)  # [batch, num_classes]
+        
+        # Manual backward for the linear layer
+        # Gradient w.r.t. bias: mean over batch
+        grad_bias = grad_logits.mean(dim=0) * lr
+        
+        # Gradient w.r.t. weight: outer product
+        grad_weight = torch.einsum('bc,bd->cd', grad_logits, x) / x.size(0)  # [num_classes, embed_dim]
+        grad_weight = grad_weight * lr
+        
+        # Apply gradients (only task classes will have non-zero gradients)
+        with torch.no_grad():
+            model.linear.weight -= grad_weight
+            model.linear.bias -= grad_bias
+
+
 def train_epoch_bce_per_class_lr(model, dataloader, per_class_lr, device, num_classes=10):
     """
     Train for one epoch with BCE loss, using different LR per class.
@@ -578,6 +622,57 @@ def train_continual_bce_constant_lr(
     }
 
 
+def train_continual_bce_task_only(
+    tasks, train_dataset, device, config,
+) -> dict:
+    """
+    Train continually with BCE loss, but ONLY update task-specific class outputs.
+    
+    Other class outputs are left completely unchanged. This is a simple baseline
+    that avoids the y=0 target problem entirely by not training old classes at all.
+    """
+    
+    model = LinearClassifier(config.embedding_dim).to(device)
+    
+    all_loader = DataLoader(train_dataset, batch_size=config.batch_size, shuffle=False)
+    
+    task_accs_history = []
+    task_accs_history_multihead = []
+    class_stats_history = []
+    
+    for task_idx, task in enumerate(tasks):
+        train_loader = DataLoader(task.train, batch_size=config.batch_size, shuffle=True)
+        
+        print(f"  Task {task_idx + 1} (classes {task.classes}): Training task classes only...")
+        
+        for epoch in range(config.epochs_per_task):
+            train_epoch_bce_task_only(model, train_loader, device, task.classes, config.lr)
+        
+        # Evaluate
+        task_accs = evaluate_all_tasks(model, tasks, device, config.batch_size)
+        task_accs_multi = evaluate_all_tasks_multihead(model, tasks, device, config.batch_size)
+        task_accs_history.append(task_accs)
+        task_accs_history_multihead.append(task_accs_multi)
+        
+        # Get class logit statistics
+        stats = get_class_logit_stats(model, all_loader, device)
+        class_stats_history.append(stats)
+        
+        # Print per-class mean logits
+        logit_str = ", ".join([f"c{c}:{stats[c]['mean']:.2f}" for c in range(10)])
+        print(f"    Mean logits: {logit_str}")
+        
+        accs_str = ", ".join([f"T{i+1}:{a*100:.1f}%" for i, a in enumerate(task_accs)])
+        print(f"    → Single-head: {accs_str}")
+    
+    return {
+        'task_accs_history': task_accs_history,
+        'task_accs_history_multihead': task_accs_history_multihead,
+        'class_stats_history': class_stats_history,
+        'method_name': 'BCE Task-Only',
+    }
+
+
 def train_continual_bce_adjusted_lr(
     tasks, train_dataset, device, config,
 ) -> dict:
@@ -728,6 +823,7 @@ def visualize_results(results, tasks, output_dir):
     # Colors
     colors = {
         'constant': 'red',
+        'task_only': 'orange',
         'adjusted': 'blue',
         'joint': 'green',
     }
@@ -735,17 +831,20 @@ def visualize_results(results, tasks, output_dir):
     # Plot 1: Final single-head accuracies
     ax = axes[0, 0]
     x = np.arange(5)
-    width = 0.25
+    width = 0.2
     
     constant_accs = results['constant']['task_accs_history'][-1]
+    task_only_accs = results['task_only']['task_accs_history'][-1]
     adjusted_accs = results['adjusted']['task_accs_history'][-1]
     joint_accs = results['joint']['final']
     
-    ax.bar(x - width, [a*100 for a in constant_accs], width, 
-           label=f"Constant LR ({np.mean(constant_accs)*100:.1f}%)", color=colors['constant'], alpha=0.7)
-    ax.bar(x, [a*100 for a in adjusted_accs], width,
-           label=f"Adjusted LR ({np.mean(adjusted_accs)*100:.1f}%)", color=colors['adjusted'], alpha=0.7)
-    ax.bar(x + width, [a*100 for a in joint_accs], width,
+    ax.bar(x - 1.5*width, [a*100 for a in constant_accs], width, 
+           label=f"Constant ({np.mean(constant_accs)*100:.1f}%)", color=colors['constant'], alpha=0.7)
+    ax.bar(x - 0.5*width, [a*100 for a in task_only_accs], width,
+           label=f"Task-Only ({np.mean(task_only_accs)*100:.1f}%)", color=colors['task_only'], alpha=0.7)
+    ax.bar(x + 0.5*width, [a*100 for a in adjusted_accs], width,
+           label=f"Adjusted ({np.mean(adjusted_accs)*100:.1f}%)", color=colors['adjusted'], alpha=0.7)
+    ax.bar(x + 1.5*width, [a*100 for a in joint_accs], width,
            label=f"Joint ({np.mean(joint_accs)*100:.1f}%)", color=colors['joint'], alpha=0.7)
     
     ax.set_xlabel('Task')
@@ -753,7 +852,7 @@ def visualize_results(results, tasks, output_dir):
     ax.set_title('Final Task Accuracies (Single-head)')
     ax.set_xticks(x)
     ax.set_xticklabels([f'T{i+1}\n({tasks[i].classes[0]},{tasks[i].classes[1]})' for i in range(5)])
-    ax.legend(fontsize=9)
+    ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3, axis='y')
     ax.set_ylim(0, 105)
     
@@ -761,14 +860,17 @@ def visualize_results(results, tasks, output_dir):
     ax = axes[0, 1]
     
     constant_multi = results['constant']['task_accs_history_multihead'][-1]
+    task_only_multi = results['task_only']['task_accs_history_multihead'][-1]
     adjusted_multi = results['adjusted']['task_accs_history_multihead'][-1]
     joint_multi = results['joint']['final_multi']
     
-    ax.bar(x - width, [a*100 for a in constant_multi], width,
-           label=f"Constant LR ({np.mean(constant_multi)*100:.1f}%)", color=colors['constant'], alpha=0.7)
-    ax.bar(x, [a*100 for a in adjusted_multi], width,
-           label=f"Adjusted LR ({np.mean(adjusted_multi)*100:.1f}%)", color=colors['adjusted'], alpha=0.7)
-    ax.bar(x + width, [a*100 for a in joint_multi], width,
+    ax.bar(x - 1.5*width, [a*100 for a in constant_multi], width,
+           label=f"Constant ({np.mean(constant_multi)*100:.1f}%)", color=colors['constant'], alpha=0.7)
+    ax.bar(x - 0.5*width, [a*100 for a in task_only_multi], width,
+           label=f"Task-Only ({np.mean(task_only_multi)*100:.1f}%)", color=colors['task_only'], alpha=0.7)
+    ax.bar(x + 0.5*width, [a*100 for a in adjusted_multi], width,
+           label=f"Adjusted ({np.mean(adjusted_multi)*100:.1f}%)", color=colors['adjusted'], alpha=0.7)
+    ax.bar(x + 1.5*width, [a*100 for a in joint_multi], width,
            label=f"Joint ({np.mean(joint_multi)*100:.1f}%)", color=colors['joint'], alpha=0.7)
     
     ax.set_xlabel('Task')
@@ -776,18 +878,34 @@ def visualize_results(results, tasks, output_dir):
     ax.set_title('Final Task Accuracies (Multi-head)')
     ax.set_xticks(x)
     ax.set_xticklabels([f'T{i+1}\n({tasks[i].classes[0]},{tasks[i].classes[1]})' for i in range(5)])
-    ax.legend(fontsize=9)
+    ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3, axis='y')
     ax.set_ylim(0, 105)
     
-    # Plot 3: Class logit evolution - Constant LR
+    # Plot 3: Class logit evolution - Task-Only (the new baseline)
     ax = axes[0, 2]
     class_colors = plt.cm.tab10(np.arange(10))
     
     for c in range(10):
-        logits = [results['constant']['class_stats_history'][t][c]['mean'] 
+        logits = [results['task_only']['class_stats_history'][t][c]['mean'] 
                   for t in range(5)]
         ax.plot(range(1, 6), logits, 'o-', color=class_colors[c], 
+                label=f'Class {c}', linewidth=2, markersize=6)
+    
+    ax.axhline(y=0, color='gray', linestyle='--', alpha=0.5)
+    ax.set_xlabel('After Training on Task #')
+    ax.set_ylabel('Mean Class Logit')
+    ax.set_title('Class Logit Evolution (Task-Only BCE)')
+    ax.legend(fontsize=7, ncol=2, loc='lower left')
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 4: Class logit evolution - Constant LR (for comparison)
+    ax = axes[1, 0]
+    
+    for c in range(10):
+        logits = [results['constant']['class_stats_history'][t][c]['mean'] 
+                  for t in range(5)]
+        ax.plot(range(1, 6), logits, 'o-', color=class_colors[c],
                 label=f'Class {c}', linewidth=2, markersize=6)
     
     ax.axhline(y=0, color='gray', linestyle='--', alpha=0.5)
@@ -797,76 +915,67 @@ def visualize_results(results, tasks, output_dir):
     ax.legend(fontsize=7, ncol=2, loc='lower left')
     ax.grid(True, alpha=0.3)
     
-    # Plot 4: Class logit evolution - Adjusted LR
-    ax = axes[1, 0]
-    
-    for c in range(10):
-        logits = [results['adjusted']['class_stats_history'][t][c]['mean'] 
-                  for t in range(5)]
-        ax.plot(range(1, 6), logits, 'o-', color=class_colors[c],
-                label=f'Class {c}', linewidth=2, markersize=6)
-    
-    ax.axhline(y=0, color='gray', linestyle='--', alpha=0.5)
-    ax.set_xlabel('After Training on Task #')
-    ax.set_ylabel('Mean Class Logit')
-    ax.set_title('Class Logit Evolution (Adjusted LR)')
-    ax.legend(fontsize=7, ncol=2, loc='lower left')
-    ax.grid(True, alpha=0.3)
-    
     # Plot 5: Forgetting comparison
     ax = axes[1, 1]
     
     # Compute forgetting for each task
     constant_forget = []
+    task_only_forget = []
     adjusted_forget = []
     
     for task_idx in range(5):
         # Peak accuracy (right after training on that task)
         constant_peak = results['constant']['task_accs_history'][task_idx][task_idx]
+        task_only_peak = results['task_only']['task_accs_history'][task_idx][task_idx]
         adjusted_peak = results['adjusted']['task_accs_history'][task_idx][task_idx]
         
         # Final accuracy
         constant_final = results['constant']['task_accs_history'][-1][task_idx]
+        task_only_final = results['task_only']['task_accs_history'][-1][task_idx]
         adjusted_final = results['adjusted']['task_accs_history'][-1][task_idx]
         
         constant_forget.append((constant_peak - constant_final) * 100)
+        task_only_forget.append((task_only_peak - task_only_final) * 100)
         adjusted_forget.append((adjusted_peak - adjusted_final) * 100)
     
-    ax.bar(x - 0.2, constant_forget, 0.35, label='Constant LR', color=colors['constant'], alpha=0.7)
-    ax.bar(x + 0.2, adjusted_forget, 0.35, label='Adjusted LR', color=colors['adjusted'], alpha=0.7)
+    ax.bar(x - 0.25, constant_forget, 0.25, label='Constant', color=colors['constant'], alpha=0.7)
+    ax.bar(x, task_only_forget, 0.25, label='Task-Only', color=colors['task_only'], alpha=0.7)
+    ax.bar(x + 0.25, adjusted_forget, 0.25, label='Adjusted', color=colors['adjusted'], alpha=0.7)
     
     ax.set_xlabel('Task')
     ax.set_ylabel('Forgetting (Peak - Final) %')
     ax.set_title('Forgetting per Task')
     ax.set_xticks(x)
     ax.set_xticklabels([f'T{i+1}' for i in range(5)])
-    ax.legend()
+    ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3, axis='y')
     
     # Plot 6: Summary comparison
     ax = axes[1, 2]
     
-    methods = ['Constant\nLR', 'Adjusted\nLR', 'Joint']
+    methods = ['Constant', 'Task-Only', 'Adjusted', 'Joint']
     single_accs = [
         np.mean(constant_accs) * 100,
+        np.mean(task_only_accs) * 100,
         np.mean(adjusted_accs) * 100,
         np.mean(joint_accs) * 100,
     ]
     multi_accs = [
         np.mean(constant_multi) * 100,
+        np.mean(task_only_multi) * 100,
         np.mean(adjusted_multi) * 100,
         np.mean(joint_multi) * 100,
     ]
-    bar_colors = [colors['constant'], colors['adjusted'], colors['joint']]
+    bar_colors = [colors['constant'], colors['task_only'], colors['adjusted'], colors['joint']]
     
-    x_m = np.arange(3)
+    x_m = np.arange(4)
     ax.bar(x_m - 0.2, single_accs, 0.35, color=bar_colors, alpha=0.4, 
            label='Single-head', hatch='///')
     bars = ax.bar(x_m + 0.2, multi_accs, 0.35, color=bar_colors, alpha=0.8, 
                   label='Multi-head')
     
     ax.set_xticks(x_m)
-    ax.set_xticklabels(methods)
+    ax.set_xticklabels(methods, fontsize=9)
     ax.set_ylabel('Average Accuracy (%)')
     ax.set_title('Summary: Method Comparison')
     ax.set_ylim(0, 105)
@@ -875,7 +984,7 @@ def visualize_results(results, tasks, output_dir):
     
     for bar, val in zip(bars, multi_accs):
         ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1,
-                f'{val:.1f}%', ha='center', va='bottom', fontsize=9)
+                f'{val:.1f}%', ha='center', va='bottom', fontsize=8)
     
     plt.tight_layout()
     plot_path = output_dir / f'{experiment_basename}_results.png'
@@ -942,25 +1051,34 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
     
     # Step 2: Train with constant LR
     print("\n" + "="*70)
-    print("STEP 2: BCE with Constant LR")
+    print("STEP 2: BCE with Constant LR (all classes)")
     print("="*70)
     
     constant_results = train_continual_bce_constant_lr(
         tasks, train_dataset, device, config
     )
     
-    # Step 3: Train with adjusted LR
+    # Step 3: Train with task-only BCE (no y=0 for old classes)
     print("\n" + "="*70)
-    print("STEP 3: BCE with Adjusted LR per Class")
+    print("STEP 3: BCE Task-Only (only train current task classes)")
+    print("="*70)
+    
+    task_only_results = train_continual_bce_task_only(
+        tasks, train_dataset, device, config
+    )
+    
+    # Step 4: Train with adjusted LR
+    print("\n" + "="*70)
+    print("STEP 4: BCE with Adjusted LR per Class")
     print("="*70)
     
     adjusted_results = train_continual_bce_adjusted_lr(
         tasks, train_dataset, device, config
     )
     
-    # Step 4: Joint training (upper bound)
+    # Step 5: Joint training (upper bound)
     print("\n" + "="*70)
-    print("STEP 4: Joint BCE Training (Upper Bound)")
+    print("STEP 5: Joint BCE Training (Upper Bound)")
     print("="*70)
     
     joint_results = train_joint_bce(train_dataset, tasks, device, config)
@@ -969,6 +1087,7 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
     # Collect results
     results = {
         'constant': constant_results,
+        'task_only': task_only_results,
         'adjusted': adjusted_results,
         'joint': joint_results,
     }
@@ -988,16 +1107,19 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
     print("="*70)
     
     constant_avg = np.mean(constant_results['task_accs_history'][-1])
+    task_only_avg = np.mean(task_only_results['task_accs_history'][-1])
     adjusted_avg = np.mean(adjusted_results['task_accs_history'][-1])
     joint_avg = np.mean(joint_results['final'])
     
     constant_multi = np.mean(constant_results['task_accs_history_multihead'][-1])
+    task_only_multi = np.mean(task_only_results['task_accs_history_multihead'][-1])
     adjusted_multi = np.mean(adjusted_results['task_accs_history_multihead'][-1])
     joint_multi = np.mean(joint_results['final_multi'])
     
     print(f"\n{'Method':<25} {'Single-head':<15} {'Multi-head':<15}")
     print("-"*55)
     print(f"{'BCE Constant LR':<25} {constant_avg*100:.1f}%{'':<10} {constant_multi*100:.1f}%")
+    print(f"{'BCE Task-Only':<25} {task_only_avg*100:.1f}%{'':<10} {task_only_multi*100:.1f}%")
     print(f"{'BCE Adjusted LR':<25} {adjusted_avg*100:.1f}%{'':<10} {adjusted_multi*100:.1f}%")
     print(f"{'Joint BCE':<25} {joint_avg*100:.1f}%{'':<10} {joint_multi*100:.1f}%")
     
@@ -1005,18 +1127,22 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
     print("OBSERVATIONS")
     print("="*70)
     print("""
-1. CLASS LOGIT EVOLUTION (Constant LR):
-   - Watch how old class logits drift toward -∞ as they see only y=0 targets
+1. BCE TASK-ONLY (new baseline):
+   - Only trains output neurons for current task's classes
+   - Old class outputs are completely frozen (no y=0 gradient)
+   - Should show NO forgetting at the output layer level
+
+2. BCE CONSTANT LR:
+   - Old class logits drift toward 0 as they see only y=0 targets
    - This confirms the hypothesis: BCE pushes old classes to output 0
 
-2. ADJUSTED LR EFFECT:
-   - Per-class LR adjustment attempts to maintain proper base rates
-   - Uses the exact logistic regression formula from toy experiment
-   - Should prevent old class logits from collapsing
+3. BCE ADJUSTED LR:
+   - Per-class LR adjustment maintains proper base rates
+   - Uses exact logistic regression formula from toy experiment
 
-3. FROZEN EMBEDDINGS:
+4. FROZEN EMBEDDINGS:
    - Isolates output layer dynamics from representation learning
-   - Allows clean testing of the LR adjustment theory
+   - Allows clean comparison of different output layer strategies
 """)
     
     # Clear device cache
