@@ -41,6 +41,49 @@
 - The "independent classifiers" intuition doesn't hold because the shared backbone still experiences interference
 - Follow-up: Consider output-layer-only BCE training, or modular architectures where each class has independent pathways
 
+### Update: Added BCE Task-Only Mode
+
+Added a "task-only" mode where BCE is only applied to the current task's 2 classes (no y=0 gradient for old classes at the output layer).
+
+**Updated Results (Single-head):**
+| Method | Avg Acc |
+|--------|---------|
+| CE + SGD | 19.3% |
+| CE + Adam | 19.4% |
+| BCE + SGD | 18.5% |
+| BCE + Adam | 19.6% |
+| **BCE Task-Only + SGD** | **59.5%** |
+| BCE Task-Only + Adam | 22.8% |
+| Joint CE | 96.4% |
+| Joint BCE | 97.1% |
+
+**Multi-head Results:**
+| Method | Avg Acc |
+|--------|---------|
+| CE + SGD | 97.5% |
+| CE + Adam | 59.4% |
+| BCE + SGD | 94.0% |
+| BCE + Adam | 63.9% |
+| BCE Task-Only + SGD | 96.4% |
+| BCE Task-Only + Adam | 80.6% |
+
+**Key Findings:**
+1. **BCE Task-Only + SGD achieves 59.5%** - 3x better than any other continual method (~19%)!
+2. **Adam hurts BCE Task-Only (22.8% vs 59.5%)** - Adam's momentum causes backbone representation shift, causing interference even when output layer is protected
+3. **SGD preserves representations** - Multi-head shows CE + SGD at 97.5% vs CE + Adam at 59.4%
+
+**Insight - Two Sources of Forgetting:**
+1. **Output layer interference**: Old class logits get pushed to extreme values
+2. **Backbone representation shift**: Hidden layer weights change, destroying old representations
+
+BCE Task-Only addresses #1, while SGD (vs Adam) mitigates #2 by making smaller, more stable updates.
+
+**Comparison with Frozen Embeddings Experiment:**
+- Frozen embeddings: Task-Only barely helped (74% vs 72%)
+- Full network: Task-Only + SGD helps enormously (59.5% vs 19.3%)
+
+This confirms that with frozen embeddings, the remaining forgetting is due to output layer calibration issues. But with a full network, protecting the output layer AND using SGD together provide significant protection against forgetting.
+
 ---
 
 ## 2026-01-01 22:00 - Frozen Embeddings + BCE with LR Adjustment
@@ -80,6 +123,26 @@
 - The adjusted logits become very large (400+), which may cause numerical issues
 - Multi-head accuracy is near-perfect (99.3%) for all methods, confirming the problem is output interference
 - Future: normalize logits, or use a more sophisticated target calculation
+
+### Update: Added Task-Only Baseline
+
+Added a simple baseline that only trains output neurons for current task classes (no y=0 gradient for old classes).
+
+**Updated Results:**
+| Method | Single-head | Multi-head |
+|--------|-------------|------------|
+| BCE Constant LR | 72.3% | 99.0% |
+| BCE Task-Only | 74.0% | 99.3% |
+| BCE Adjusted LR | **87.4%** | 99.3% |
+| Joint BCE | 97.0% | 99.2% |
+
+**Key Finding:** Task-Only is only marginally better than Constant LR (74.0% vs 72.3%)!
+
+**Why?** While Task-Only prevents old class logits from going to 0, it creates **uncalibrated logits**:
+- Class 1 ends up with logit 299, Class 4 at 142, Class 8 at 43
+- This imbalance disrupts the relative ordering between classes
+
+**Insight:** The problem is not just preventing logit collapse, but maintaining **calibration** across all classes. Adjusted LR (87.4%) works best because it accounts for the proper base rate each class should have.
 
 ---
 

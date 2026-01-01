@@ -218,6 +218,48 @@ def train_epoch_bce(model, dataloader, optimizer, device, num_classes=10):
     return total_loss / total, correct / total
 
 
+def train_epoch_bce_task_only(model, dataloader, optimizer, device, task_classes: list[int], num_classes=10):
+    """
+    Train for one epoch with BCE loss, but ONLY on the task's classes.
+    
+    Other class outputs are not updated (no y=0 target for old classes).
+    This avoids pushing old class outputs toward 0.
+    """
+    model.train()
+    total_loss = 0
+    correct = 0
+    total = 0
+    
+    # Create mask for task classes
+    task_mask = torch.zeros(num_classes, device=device)
+    for c in task_classes:
+        task_mask[c] = 1.0
+    
+    for x, y in dataloader:
+        x, y = x.to(device), y.to(device)
+        
+        # Convert labels to one-hot for BCE
+        y_onehot = F.one_hot(y, num_classes=num_classes).float()
+        
+        optimizer.zero_grad()
+        logits = model(x)
+        
+        # Only compute BCE loss for task classes
+        # Mask both logits and targets to only include task classes
+        logits_masked = logits[:, task_classes]
+        targets_masked = y_onehot[:, task_classes]
+        
+        loss = F.binary_cross_entropy_with_logits(logits_masked, targets_masked)
+        loss.backward()
+        optimizer.step()
+        
+        total_loss += loss.item() * x.size(0)
+        correct += (logits.argmax(dim=1) == y).sum().item()
+        total += x.size(0)
+    
+    return total_loss / total, correct / total
+
+
 @torch.no_grad()
 def evaluate(model, dataloader, device):
     """Evaluate model accuracy using argmax."""
@@ -305,6 +347,7 @@ def train_continual(
     batch_size: int,
     use_bce: bool = False,
     use_adam: bool = False,
+    bce_task_only: bool = False,
     verbose: bool = True,
 ) -> ContinualResult:
     """
@@ -318,9 +361,15 @@ def train_continual(
         batch_size: Batch size
         use_bce: If True, use BCE loss; otherwise use CrossEntropy
         use_adam: If True, use Adam; otherwise use SGD
+        bce_task_only: If True and use_bce, only train on task's classes (no y=0 for others)
         verbose: Print progress
     """
-    loss_type = "BCE" if use_bce else "CE"
+    if bce_task_only:
+        loss_type = "BCE-TaskOnly"
+    elif use_bce:
+        loss_type = "BCE"
+    else:
+        loss_type = "CE"
     opt_type = "Adam" if use_adam else "SGD"
     method_name = f"{loss_type} + {opt_type}"
     
@@ -342,7 +391,9 @@ def train_continual(
         
         # Train on current task
         for epoch in range(epochs_per_task):
-            if use_bce:
+            if bce_task_only:
+                train_epoch_bce_task_only(model, train_loader, optimizer, device, task.classes)
+            elif use_bce:
                 train_epoch_bce(model, train_loader, optimizer, device)
             else:
                 train_epoch_ce(model, train_loader, optimizer, device)
@@ -431,7 +482,7 @@ def visualize_results(results, tasks, output_dir, num_seeds):
     fig, axes = plt.subplots(2, 3, figsize=(18, 10))
     
     # Define methods and colors
-    continual_methods = ['ce_sgd', 'ce_adam', 'bce_sgd', 'bce_adam']
+    continual_methods = ['ce_sgd', 'ce_adam', 'bce_sgd', 'bce_adam', 'bce_task_sgd', 'bce_task_adam']
     joint_methods = ['joint_ce_adam', 'joint_bce_adam']
     all_methods = continual_methods + joint_methods
     
@@ -440,8 +491,10 @@ def visualize_results(results, tasks, output_dir, num_seeds):
         'ce_adam': 'purple',
         'bce_sgd': 'blue',
         'bce_adam': 'cyan',
-        'joint_ce_adam': 'orange',
-        'joint_bce_adam': 'green',
+        'bce_task_sgd': 'orange',
+        'bce_task_adam': 'gold',
+        'joint_ce_adam': 'green',
+        'joint_bce_adam': 'darkgreen',
     }
     
     labels = {
@@ -449,14 +502,16 @@ def visualize_results(results, tasks, output_dir, num_seeds):
         'ce_adam': 'CE + Adam',
         'bce_sgd': 'BCE + SGD',
         'bce_adam': 'BCE + Adam',
-        'joint_ce_adam': 'Joint CE + Adam',
-        'joint_bce_adam': 'Joint BCE + Adam',
+        'bce_task_sgd': 'BCE-Task + SGD',
+        'bce_task_adam': 'BCE-Task + Adam',
+        'joint_ce_adam': 'Joint CE',
+        'joint_bce_adam': 'Joint BCE',
     }
     
     # Plot 1: Final task accuracies (single-head) - Continual only
     ax = axes[0, 0]
     x = np.arange(5)
-    width = 0.2
+    width = 0.12
     
     for i, method in enumerate(continual_methods):
         offset = (i - len(continual_methods)/2 + 0.5) * width
@@ -564,7 +619,7 @@ def visualize_results(results, tasks, output_dir, num_seeds):
     ax = axes[1, 2]
     
     # Compare forgetting (difference between final and peak accuracy)
-    methods_to_compare = ['ce_adam', 'bce_adam', 'ce_sgd', 'bce_sgd']
+    methods_to_compare = ['ce_adam', 'bce_adam', 'bce_task_adam', 'ce_sgd', 'bce_sgd', 'bce_task_sgd']
     
     forgetting_single = []
     forgetting_multi = []
@@ -665,6 +720,8 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
         'ce_adam': [],
         'bce_sgd': [],
         'bce_adam': [],
+        'bce_task_sgd': [],
+        'bce_task_adam': [],
         'joint_ce_adam': [],
         'joint_bce_adam': [],
     }
@@ -739,6 +796,40 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
             batch_size=config.batch_size, use_bce=True, use_adam=True, verbose=True
         )
         all_results['bce_adam'].append({
+            'history': result.task_accs_history,
+            'history_multi': result.task_accs_history_multihead,
+            'final': result.final_task_accs,
+            'final_multi': result.final_task_accs_multihead,
+            'avg': result.final_avg_acc,
+            'avg_multi': result.final_avg_acc_multihead,
+        })
+        
+        print("\n" + "="*60)
+        print("BCE TASK-ONLY + SGD (Continual)")
+        print("="*60)
+        result = train_continual(
+            tasks, device, lr=config.lr, epochs_per_task=config.epochs_per_task,
+            batch_size=config.batch_size, use_bce=True, use_adam=False, 
+            bce_task_only=True, verbose=True
+        )
+        all_results['bce_task_sgd'].append({
+            'history': result.task_accs_history,
+            'history_multi': result.task_accs_history_multihead,
+            'final': result.final_task_accs,
+            'final_multi': result.final_task_accs_multihead,
+            'avg': result.final_avg_acc,
+            'avg_multi': result.final_avg_acc_multihead,
+        })
+        
+        print("\n" + "="*60)
+        print("BCE TASK-ONLY + ADAM (Continual)")
+        print("="*60)
+        result = train_continual(
+            tasks, device, lr=config.lr, epochs_per_task=config.epochs_per_task,
+            batch_size=config.batch_size, use_bce=True, use_adam=True,
+            bce_task_only=True, verbose=True
+        )
+        all_results['bce_task_adam'].append({
             'history': result.task_accs_history,
             'history_multi': result.task_accs_history_multihead,
             'final': result.final_task_accs,
