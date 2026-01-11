@@ -78,7 +78,7 @@ class ExperimentConfig:
     embeddings_file: str = "mnist_embeddings.pkl"
     
     # Logging
-    use_wandb: bool = False
+    use_wandb: bool = True
     wandb_project: str = "continual-learning"
     wandb_entity: Optional[str] = None
 
