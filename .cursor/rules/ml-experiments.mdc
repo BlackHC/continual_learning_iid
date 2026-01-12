@@ -127,7 +127,10 @@ if wandb_run is not None:
 **Results**:
 - Summary of findings
 - Key metrics/observations
-- Plots generated (list filenames)
+
+**Plots**:
+
+<img src="experiment_name_results.png" alt="Description" style="max-width: 100%; height: auto;" />
 
 **Notes**:
 - Any observations, issues, or follow-up ideas
@@ -139,6 +142,27 @@ if wandb_run is not None:
 - Update the entry with results after running the experiment
 - Keep entries in reverse chronological order (newest first)
 - Reference the exact filename with datetime suffix
+
+### Embedding Plots in Research Logs
+- Include plots directly in the research log for easy visual reference
+- Use HTML img tags with inline CSS for consistent sizing:
+```markdown
+<img src="experiment_name_results.png" style="max-width: 80%; height: auto;" />
+```
+- Recommended widths:
+  - Main results/comparison plots: `max-width: 80%` to `max-width: 100%`
+  - Smaller supplementary plots: `max-width: 60%`
+  - Side-by-side plots: `max-width: 48%` with `display: inline-block`
+- Use relative paths (same directory as the research log)
+- Add alt text for accessibility: `alt="Description of the plot"`
+- Example with multiple plots:
+```markdown
+**Plots**:
+
+<img src="experiment_results.png" alt="Main results comparing methods" style="max-width: 100%; height: auto;" />
+
+<img src="experiment_ablation.png" alt="Ablation study" style="max-width: 80%; height: auto;" />
+```
 
 ### Example Log Entry
 ```markdown
@@ -157,7 +181,12 @@ if wandb_run is not None:
 **Results**:
 - Progressive training shows slower initial learning but comparable final accuracy
 - Muon optimizer maintains better plasticity across channel transitions
-- Plots: `plasticity_collapse_channel_masking_20250115_143022_results.png`, `plasticity_collapse_channel_masking_20250115_143022_analysis.png`
+
+**Plots**:
+
+<img src="plasticity_collapse_channel_masking_20250115_143022_results.png" alt="Results comparing progressive vs direct training" style="max-width: 100%; height: auto;" />
+
+<img src="plasticity_collapse_channel_masking_20250115_143022_analysis.png" alt="Plasticity analysis across channel transitions" style="max-width: 80%; height: auto;" />
 
 **Notes**:
 - Interesting: RGB accuracy plateaus earlier in progressive condition
