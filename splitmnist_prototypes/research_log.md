@@ -94,8 +94,68 @@
 - Key question: Does the low-dimensional approximation lose too much information?
 
 **Plots**:
-- `prototype_functional_reg_20260112_results.png` - Main comparison results
-- `prototype_functional_reg_20260112_generated_samples.png` - Real vs generated samples
-- `prototype_functional_reg_20260112_eigenvalue_analysis.png` - Eigenvalue spectrum
-- `prototype_functional_reg_20260112_ablation_samples.png` - Sample count ablation
 
+<img src="prototype_functional_reg_20260112_results.png" alt="Main comparison results showing baseline vs proto-reg vs joint training" style="max-width: 100%; height: auto;" />
+
+<img src="prototype_functional_reg_20260112_generated_samples.png" alt="Real vs generated prototype samples for each digit class" style="max-width: 80%; height: auto;" />
+
+<img src="prototype_functional_reg_20260112_eigenvalue_analysis.png" alt="Eigenvalue spectrum showing variance explained by components" style="max-width: 80%; height: auto;" />
+
+<img src="prototype_functional_reg_20260112_ablation_samples.png" alt="Ablation study on number of prototype samples" style="max-width: 80%; height: auto;" />
+
+---
+
+## 2026-01-12 - Prototype Ablations (Noise and Real Samples)
+
+**File**: `prototype_ablations_20260112.py`
+
+**Purpose**: Additional ablations to understand:
+1. Does residual noise help or hurt the prototype-generated samples?
+2. How does prototype-based generation compare to storing real samples?
+
+**Configuration**:
+- Same as main experiment (2 epochs, lr=0.01, SGD, K=10 components)
+- Seeds: 3
+
+### Ablation 1: With vs Without Residual Noise
+
+| Method | Single-head | Multi-head |
+|--------|-------------|------------|
+| Proto +noise | 89.5 ± 0.2% | 97.9 ± 0.1% |
+| Proto -noise | 89.9 ± 0.1% | 98.0 ± 0.0% |
+
+**Finding**: Residual noise makes essentially no difference. The eigenspace components alone are sufficient.
+
+### Ablation 2: Real Sample Replay vs Prototype-Generated
+
+| Method | Single-head | Multi-head |
+|--------|-------------|------------|
+| Real N=10 | 27.2 ± 0.4% | 97.7 ± 0.1% |
+| Real N=50 | 38.9 ± 1.1% | 97.7 ± 0.1% |
+| Real N=100 | 60.4 ± 0.4% | 97.9 ± 0.1% |
+| **Proto N=10** | **80.2 ± 1.4%** | 97.7 ± 0.1% |
+| Proto N=50 | 89.0 ± 0.0% | 97.9 ± 0.1% |
+| Proto N=100 | 89.5 ± 0.2% | 97.9 ± 0.1% |
+
+**Key Finding**: Prototype-generated samples MASSIVELY outperform real sample replay!
+- At N=10: Proto 80.2% vs Real 27.2% (**3x better**)
+- At N=50: Proto 89.0% vs Real 38.9% (**2.3x better**)
+- At N=100: Proto 89.5% vs Real 60.4% (**1.5x better**)
+
+**Why Prototypes Work Better Than Real Samples**:
+
+1. **Centered around class mean**: Prototype samples are centered on the class centroid, making them more representative of the "average" class member
+2. **Systematic variation coverage**: The eigenspace systematically captures the main modes of variation
+3. **No idiosyncratic features**: Real samples may have outlier features that don't generalize
+4. **Better regularization targets**: The prototype samples define a cleaner decision boundary
+
+**Implications**:
+- For functional regularization, generated prototype samples are more effective than stored real samples
+- Even 10 prototype samples provide strong regularization (80.2%)
+- The eigenspace representation is a highly efficient way to compress class information
+
+**Plots**:
+
+<img src="prototype_ablations_20260112_ablation_noise.png" alt="Ablation: with vs without residual noise" style="max-width: 80%; height: auto;" />
+
+<img src="prototype_ablations_20260112_ablation_real_samples.png" alt="Comparison: real sample replay vs prototype-generated samples" style="max-width: 80%; height: auto;" />
