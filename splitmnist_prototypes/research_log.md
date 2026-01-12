@@ -1,5 +1,88 @@
 # Split MNIST Prototypes Experiments - Research Log
 
+## 2026-01-12 - Prototype-Only Training Ablation
+
+**File**: `ablations/prototype_only_training_20260112.py`
+
+**Purpose**: Test how well models can learn from prototype-generated samples alone (no real training data), varying the number of PCA components (K) and samples per class (N). Compare against training on N real samples per class.
+
+**Key Question**: Is the eigenspace a good compression of class information for training?
+
+**Configuration**:
+- Optimizer: Adam (lr=0.001)
+- Training steps: ~500 (scaled inversely with N)
+- K (components): [0, 1, 2, 5, 10, 20, 50]
+- N (samples/class): [10, 20, 50, 100, 200, 500]
+- Seeds: 3
+- Architecture: SimpleMLP (400-200)
+
+**Results - Prototype Training (K × N)**:
+
+| K | N=10 | N=20 | N=50 | N=100 | N=200 | N=500 |
+|---|------|------|------|-------|-------|-------|
+| **0*** | **79.1** | 79.2 | 78.7 | 78.3 | 78.1 | 78.5 |
+| 1 | 81.6 | 82.2 | 82.7 | 82.8 | 82.9 | 83.0 |
+| 2 | 82.8 | 85.0 | 85.4 | 85.0 | 85.1 | 84.7 |
+| 5 | 82.1 | 86.2 | 87.9 | 88.4 | 88.3 | 88.2 |
+| 10 | 79.0 | 85.4 | 88.3 | 89.7 | 90.0 | 90.2 |
+| 20 | 77.5 | 83.8 | 87.9 | 90.3 | 91.0 | 91.9 |
+| 50 | 75.2 | 83.2 | 87.4 | 88.9 | 90.9 | 92.3 |
+
+*K=0 means mean only (no variation)*
+
+**Results - Real Sample Training Baseline**:
+
+| N | Real Samples |
+|---|--------------|
+| 10 | 75.3 ± 1.4% |
+| 20 | 81.5 ± 0.5% |
+| 50 | 87.6 ± 0.7% |
+| 100 | 90.6 ± 0.3% |
+| 200 | 92.4 ± 0.3% |
+| 500 | 94.7 ± 0.1% |
+
+**Key Findings**:
+
+1. **K=0 (mean only) achieves ~79% accuracy!** Training on just the 10 class means (repeated N times with noise) gets nearly 80% accuracy regardless of N. This is remarkable.
+
+2. **Prototypes BEAT real samples at low N**:
+   - N=10: Proto K=0 gets 79.1% vs Real 75.3% (+3.8%)
+   - N=20: Proto K=5 gets 86.2% vs Real 81.5% (+4.7%)
+   - This suggests prototypes provide better regularization in low-sample regimes
+
+3. **Real samples catch up at high N**:
+   - N=100: Real 90.6% vs Proto K=20 90.3% (tie)
+   - N=500: Real 94.7% vs Proto K=50 92.3% (-2.4%)
+
+4. **Too many components with too few samples hurts**:
+   - At N=10: K=0 (79.1%) > K=50 (75.2%)
+   - High K with low N leads to overfitting on generated samples
+
+5. **Sweet spot around K=5-10 for low N**:
+   - Captures main variation without overfitting
+   - K=5, N=50: 87.9% (near optimal for that N)
+
+**Why Prototypes Beat Real at Low N**:
+- **Centered on class mean**: More representative than random outliers
+- **Systematic variation**: Covers main modes of variation efficiently
+- **Better generalization**: Less prone to overfitting on idiosyncratic features
+- **Acts as regularization**: The low-dimensional structure prevents memorization
+
+**Implications**:
+- For very low-sample regimes, prototype-generated samples are BETTER than real samples
+- Even the mean alone (K=0) provides a strong training signal
+- This validates the eigenspace as an efficient compression of class information
+
+**Plots**:
+
+<img src="ablations/prototype_only_training_20260112_heatmap_proto.png" alt="Heatmap of prototype training accuracy vs K and N" style="max-width: 100%; height: auto;" />
+
+<img src="ablations/prototype_only_training_20260112_comparison.png" alt="Comparison curves: prototype vs real sample training" style="max-width: 100%; height: auto;" />
+
+<img src="ablations/prototype_only_training_20260112_mean_only.png" alt="Mean-only (K=0) training vs real samples" style="max-width: 80%; height: auto;" />
+
+---
+
 ## 2026-01-12 - Prototype-Based Functional Regularization
 
 **File**: `prototype_functional_reg_20260112.py`
