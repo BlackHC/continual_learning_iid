@@ -1,5 +1,150 @@
 # Split MNIST Prototypes Experiments - Research Log
 
+## 2026-01-12 - CE Prototype Regularization: Epochs Ablation
+
+**File**: `prototype_functional_reg_20260112.py`
+
+**Purpose**: Test how the number of epochs per task affects CE prototype-based functional regularization, and compare with BCE version which required more epochs.
+
+**Configuration**:
+- Epochs per task: [2, 4, 8]
+- Batch size: 128
+- Learning rate: 0.01 (SGD)
+- Principal components (K): 10
+- Prototype samples per class: 100
+- Residual noise: False
+- Seeds: 3
+- Architecture: SimpleMLP (400-200)
+
+**Results (mean ± std over 3 seeds)**:
+
+| Epochs | Single-head | Multi-head |
+|--------|-------------|------------|
+| 2 | 89.9 ± 0.1% | 98.0 ± 0.0% |
+| 4 | 90.6 ± 0.3% | 98.5 ± 0.0% |
+| 8 | 90.3 ± 0.2% | 98.7 ± 0.0% |
+
+**Comparison with BCE Version**:
+
+| Loss | 2 epochs | 4 epochs | 8 epochs |
+|------|----------|----------|----------|
+| CE | 89.9% | **90.6%** | 90.3% |
+| BCE | 62.2% | 80.5% | 87.5% |
+
+**Key Findings**:
+
+1. **CE is highly efficient**: Achieves 89.9% at just 2 epochs, near-optimal
+2. **Diminishing returns after 4 epochs**: Single-head peaks at 90.6% (4 epochs), slight drop to 90.3% at 8 epochs
+3. **Multi-head continues improving**: 98.0% → 98.5% → 98.7% with more epochs
+4. **CE vs BCE gap**: At 2 epochs, CE is 28 percentage points ahead (89.9% vs 62.2%)
+5. **BCE catches up slowly**: Even at 8 epochs, BCE (87.5%) is still below CE at 2 epochs (89.9%)
+
+**Why CE is More Efficient**:
+
+1. **Softmax competition**: CE with softmax creates implicit competition between classes - if one class probability increases, others must decrease. This acts as a strong regularization signal.
+
+2. **Full distribution preservation**: KL divergence on softmax preserves the entire probability distribution, including relative rankings between classes.
+
+3. **Implicit "unseen class" constraint**: When regularizing with softmax probs that sum to 1, unseen classes are implicitly constrained to have low probability (no separate regularization needed).
+
+**Implications**:
+- For standard classification with CE, 2 epochs per task is sufficient
+- Additional epochs help multi-head accuracy but not single-head
+- BCE-based approaches need ~4x more training to approach CE performance
+
+**Plots**:
+
+<img src="prototype_functional_reg_20260112_ablation_epochs.png" alt="CE epochs ablation showing diminishing returns" style="max-width: 80%; height: auto;" />
+
+---
+
+## 2026-01-12 - BCE Prototype Functional Regularization
+
+**File**: `prototype_bce_functional_reg_20260112.py`
+
+**Purpose**: Test whether BCE (Binary Cross-Entropy) loss with a modified regularization strategy can work for continual learning. The key idea: for functional regularization on prototype samples, use 0 as the target for classes that were *unseen* when the targets were captured.
+
+**Motivation**:
+- BCE treats each class output independently (via sigmoid), unlike CE which creates competition via softmax
+- For old class prototypes, we want: (1) preserve predictions on seen classes, (2) prevent new classes from activating
+- Setting target=0 for unseen classes says "old samples shouldn't trigger new class outputs"
+
+**Approach**:
+1. Train with BCE loss (each class is independent binary classification)
+2. After each task, capture sigmoid probabilities on prototype samples
+3. For regularization during next task:
+   - Seen classes (at capture time): use captured sigmoid probs as targets
+   - Unseen classes: use 0 as target
+
+**Configuration**:
+- Epochs per task: [2, 4, 8, 16] (tested progression)
+- Batch size: 128
+- Learning rate: 0.01 (SGD)
+- Principal components (K): 10
+- Prototype samples per class: 100
+- Residual noise: False
+- Seeds: 3
+- Architecture: SimpleMLP (400-200)
+
+**Results (16 epochs, mean ± std over 3 seeds)**:
+
+| Method | Single-head | Multi-head |
+|--------|-------------|------------|
+| BCE Baseline | 19.3 ± 0.0% | 97.2 ± 0.1% |
+| **BCE Proto-Reg (K=10)** | **90.0 ± 0.1%** | **98.1 ± 0.0%** |
+| Joint BCE | 94.9 ± 0.0% | 99.2 ± 0.0% |
+
+**Epochs Scaling (BCE Proto-Reg)**:
+
+| Epochs | Single-head | Multi-head |
+|--------|-------------|------------|
+| 2 | 62.2% | 95.3% |
+| 4 | 80.5% | 96.1% |
+| 8 | 87.5% | 97.3% |
+| **16** | **90.0%** | **98.1%** |
+
+**Comparison: BCE vs CE**
+
+| Epochs | BCE | CE |
+|--------|-----|-----|
+| 2 | 62.2% | **89.9%** |
+| 4 | 80.5% | **90.6%** |
+| 8 | 87.5% | 90.3% |
+| 16 | **90.0%** | (not tested) |
+
+**Key Finding**: BCE needs **8x more epochs** (16 vs 2) to match CE performance!
+
+**Final Task Accuracies (seed 3, 8 epochs)**:
+- T1: 97.0%, T2: 85.8%, T3: 82.0%, T4: 90.4%, T5: 80.9%
+
+**Key Findings**:
+
+1. **BCE with "0 for unseen" works** - achieves 87.5% vs 19.1% baseline (68 percentage point improvement)
+2. **BCE needs more epochs than CE** - 8 epochs for BCE vs 2 epochs for CE to reach similar accuracy
+3. **Gap to joint is similar** - both BCE and CE achieve ~5.5% below their respective joint training upper bounds
+4. **Task 1 preserved excellently** - ~97% accuracy maintained throughout all tasks
+
+**Why BCE Needs More Epochs**:
+
+1. **No softmax competition**: BCE sigmoid outputs are independent, so there's no implicit competition between classes. CE softmax automatically reduces other class probabilities when one increases.
+
+2. **Weaker regularization signal**: Setting unseen classes to 0 prevents false positives but doesn't *explicitly* preserve the ranking/confidence of seen classes. CE's KL divergence on the full softmax distribution implicitly preserves relative rankings.
+
+3. **Slower convergence**: Without inter-class competition, the model needs more gradient updates to learn the same decision boundaries.
+
+**Implications**:
+- BCE-based continual learning is viable with prototype functional regularization
+- The "0 for unseen classes" strategy effectively prevents new classes from stealing representations
+- For applications requiring independent class outputs (multi-label, open-set), BCE may be preferable despite needing more training
+
+**Plots**:
+
+<img src="prototype_bce_functional_reg_20260112_results.png" alt="BCE prototype regularization results" style="max-width: 100%; height: auto;" />
+
+<img src="prototype_bce_functional_reg_20260112_generated_samples.png" alt="Generated prototype samples for BCE experiment" style="max-width: 80%; height: auto;" />
+
+---
+
 ## 2026-01-12 - Prototype-Only Training Ablation
 
 **File**: `ablations/prototype_only_training_20260112.py`

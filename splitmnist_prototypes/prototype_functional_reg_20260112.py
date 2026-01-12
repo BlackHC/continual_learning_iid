@@ -76,16 +76,19 @@ class ExperimentConfig:
     n_prototype_samples: int = 100  # Number of samples to generate per class
     reg_weight_base: float = 1.0  # Base weight for functional regularization
     use_bayesian_weight: bool = True  # Weight reg by evidence ratio
+    add_residual_noise: bool = False  # Whether to add residual noise to generated samples
     
     # Ablations
-    run_ablation_samples: bool = True  # Test different n_prototype_samples
+    run_ablation_samples: bool = False  # Test different n_prototype_samples
     ablation_sample_counts: list = field(default_factory=lambda: [10, 50, 100, 200, 500])
+    run_ablation_epochs: bool = True  # Test different epochs per task
+    ablation_epochs_counts: list = field(default_factory=lambda: [2, 4, 8])
     
     # Output
     output_dir: Path = field(default_factory=lambda: Path(__file__).parent)
     
     # Logging
-    use_wandb: bool = False
+    use_wandb: bool = True
     wandb_project: str = "continual-learning"
     wandb_entity: Optional[str] = None
 
@@ -549,6 +552,7 @@ def train_continual_with_prototypes(
     n_prototype_samples: int = 100,
     reg_weight: float = 1.0,
     use_bayesian_weight: bool = True,
+    add_residual_noise: bool = False,
     verbose: bool = True,
 ) -> tuple[ContinualResult, PrototypeStore]:
     """
@@ -618,7 +622,9 @@ def train_continual_with_prototypes(
         # Generate samples and capture current probs for ALL seen classes
         # (This will be used as regularization target in next task)
         for class_id in prototype_store.get_all_seen_classes():
-            gen_samples = prototype_store.generate_samples(class_id, n_prototype_samples)
+            gen_samples = prototype_store.generate_samples(
+                class_id, n_prototype_samples, add_residual_noise=add_residual_noise
+            )
             samples_tensor = torch.tensor(gen_samples, dtype=torch.float32)
             stored_samples[class_id] = samples_tensor.to(device)
             stored_probs[class_id] = capture_output_probs(model, samples_tensor, device)
@@ -1007,6 +1013,59 @@ def visualize_ablation_samples(ablation_results: dict, output_dir: Path):
     return plot_path
 
 
+def visualize_ablation_epochs(ablation_results: dict, output_dir: Path):
+    """Visualize ablation over number of epochs per task."""
+    experiment_basename = Path(__file__).stem
+    
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    
+    epoch_counts = sorted(ablation_results.keys())
+    avgs_single = [ablation_results[n]['avg']*100 for n in epoch_counts]
+    stds_single = [ablation_results[n]['avg_std']*100 for n in epoch_counts]
+    avgs_multi = [ablation_results[n]['avg_multi']*100 for n in epoch_counts]
+    stds_multi = [ablation_results[n]['avg_multi_std']*100 for n in epoch_counts]
+    
+    # Plot 1: Single-head accuracy vs epochs
+    ax = axes[0]
+    ax.errorbar(epoch_counts, avgs_single, yerr=stds_single, marker='o', 
+                capsize=5, linewidth=2, markersize=8, color='steelblue')
+    ax.set_xlabel('Epochs per Task')
+    ax.set_ylabel('Average Accuracy (%)')
+    ax.set_title('Single-head Accuracy vs Epochs per Task')
+    ax.set_xticks(epoch_counts)
+    ax.grid(True, alpha=0.3)
+    ax.set_ylim(0, 100)
+    
+    # Add values on bars
+    for x, y in zip(epoch_counts, avgs_single):
+        ax.annotate(f'{y:.1f}%', (x, y), textcoords="offset points", 
+                    xytext=(0, 10), ha='center', fontsize=10)
+    
+    # Plot 2: Multi-head accuracy vs epochs
+    ax = axes[1]
+    ax.errorbar(epoch_counts, avgs_multi, yerr=stds_multi, marker='s', 
+                capsize=5, linewidth=2, markersize=8, color='coral')
+    ax.set_xlabel('Epochs per Task')
+    ax.set_ylabel('Average Accuracy (%)')
+    ax.set_title('Multi-head Accuracy vs Epochs per Task')
+    ax.set_xticks(epoch_counts)
+    ax.grid(True, alpha=0.3)
+    ax.set_ylim(90, 100)
+    
+    # Add values on bars
+    for x, y in zip(epoch_counts, avgs_multi):
+        ax.annotate(f'{y:.1f}%', (x, y), textcoords="offset points", 
+                    xytext=(0, 10), ha='center', fontsize=10)
+    
+    plt.tight_layout()
+    plot_path = output_dir / f'{experiment_basename}_ablation_epochs.png'
+    plt.savefig(plot_path, dpi=150, bbox_inches='tight')
+    print(f"Saved: {plot_path}")
+    plt.close()
+    
+    return plot_path
+
+
 # =============================================================================
 # Main Experiment
 # =============================================================================
@@ -1108,6 +1167,7 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
             n_prototype_samples=config.n_prototype_samples,
             reg_weight=config.reg_weight_base,
             use_bayesian_weight=config.use_bayesian_weight,
+            add_residual_noise=config.add_residual_noise,
             verbose=True
         )
         all_results[f'Proto-Reg (K={config.n_components})'].append({
@@ -1185,6 +1245,7 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
                     n_prototype_samples=n_samples,
                     reg_weight=config.reg_weight_base,
                     use_bayesian_weight=config.use_bayesian_weight,
+                    add_residual_noise=config.add_residual_noise,
                     verbose=False
                 )
                 ablation_runs.append({
@@ -1200,6 +1261,54 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
             }
             print(f"  n={n_samples}: single={ablation_results[n_samples]['avg']*100:.1f}%, "
                   f"multi={ablation_results[n_samples]['avg_multi']*100:.1f}%")
+    
+    # =========================================================================
+    # Ablation: Number of epochs per task
+    # =========================================================================
+    
+    epochs_ablation_results = {}
+    if config.run_ablation_epochs:
+        print("\n" + "="*70)
+        print("ABLATION: EPOCHS PER TASK")
+        print("="*70)
+        
+        for n_epochs in config.ablation_epochs_counts:
+            print(f"\n--- Testing epochs_per_task = {n_epochs} ---")
+            
+            ablation_runs = []
+            for seed in range(config.num_seeds):
+                torch.manual_seed(seed)
+                np.random.seed(seed)
+                tasks = create_tasks(config.num_tasks)
+                
+                result, _ = train_continual_with_prototypes(
+                    tasks, device, lr=config.lr, epochs_per_task=n_epochs,
+                    batch_size=config.batch_size,
+                    n_components=config.n_components,
+                    n_prototype_samples=config.n_prototype_samples,
+                    reg_weight=config.reg_weight_base,
+                    use_bayesian_weight=config.use_bayesian_weight,
+                    add_residual_noise=config.add_residual_noise,
+                    verbose=(seed == 0)  # Only verbose for first seed
+                )
+                ablation_runs.append({
+                    'avg': result.final_avg_acc,
+                    'avg_multi': result.final_avg_acc_multihead,
+                    'history': result.task_accs_history,
+                    'history_multi': result.task_accs_history_multihead,
+                })
+            
+            epochs_ablation_results[n_epochs] = {
+                'avg': np.mean([r['avg'] for r in ablation_runs]),
+                'avg_std': np.std([r['avg'] for r in ablation_runs]),
+                'avg_multi': np.mean([r['avg_multi'] for r in ablation_runs]),
+                'avg_multi_std': np.std([r['avg_multi'] for r in ablation_runs]),
+                'history': ablation_runs[-1]['history'],
+                'history_multi': ablation_runs[-1]['history_multi'],
+            }
+            print(f"  epochs={n_epochs}: single={epochs_ablation_results[n_epochs]['avg']*100:.1f}% ± "
+                  f"{epochs_ablation_results[n_epochs]['avg_std']*100:.1f}%, "
+                  f"multi={epochs_ablation_results[n_epochs]['avg_multi']*100:.1f}%")
     
     # =========================================================================
     # Visualization
@@ -1227,6 +1336,12 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
     if ablation_results:
         plot_paths['ablation_samples'] = visualize_ablation_samples(
             ablation_results, config.output_dir
+        )
+    
+    # Epochs ablation visualization
+    if epochs_ablation_results:
+        plot_paths['ablation_epochs'] = visualize_ablation_epochs(
+            epochs_ablation_results, config.output_dir
         )
     
     # Upload to wandb
@@ -1268,15 +1383,24 @@ def run_experiment(config: Optional[ExperimentConfig] = None):
             multi_str = f"{r['avg_multi']*100:.1f} ± {r['avg_multi_std']*100:.1f}%"
             print(f"{n:<15} {single_str:<20} {multi_str:<20}")
     
+    if epochs_ablation_results:
+        print("\nAblation (epochs_per_task):")
+        print(f"{'Epochs':<15} {'Single-head':<20} {'Multi-head':<20}")
+        print("-"*55)
+        for n, r in sorted(epochs_ablation_results.items()):
+            single_str = f"{r['avg']*100:.1f} ± {r['avg_std']*100:.1f}%"
+            multi_str = f"{r['avg_multi']*100:.1f} ± {r['avg_multi_std']*100:.1f}%"
+            print(f"{n:<15} {single_str:<20} {multi_str:<20}")
+    
     # Clear device cache
     if device.type == 'cuda':
         torch.cuda.empty_cache()
     elif device.type == 'mps':
         torch.mps.empty_cache()
     
-    return results, ablation_results
+    return results, ablation_results, epochs_ablation_results
 
 
 if __name__ == "__main__":
-    results, ablation_results = run_experiment()
+    results, ablation_results, epochs_ablation_results = run_experiment()
 
