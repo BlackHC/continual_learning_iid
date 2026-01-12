@@ -34,8 +34,9 @@ alwaysApply: true
 
 ## Wandb Integration
 
-### Optional Wandb Usage
-- Make wandb optional with graceful fallback:
+### Default Wandb Logging
+- Wandb logging is **enabled by default** (`use_wandb: bool = True`)
+- Import wandb with graceful fallback if not installed:
 ```python
 try:
     import wandb
@@ -46,15 +47,16 @@ except ImportError:
 ```
 
 ### Wandb Configuration
-- Use a configuration dataclass with wandb settings:
+- Use a configuration dataclass with wandb settings (logging enabled by default):
 ```python
 @dataclass
 class ExperimentConfig:
     # ... other config ...
-    use_wandb: bool = True
+    use_wandb: bool = True  # Enabled by default
     wandb_project: str = "continual-learning"
     wandb_entity: Optional[str] = None
 ```
+- To disable wandb for a specific run, set `use_wandb=False` in the config
 
 ### Wandb Initialization
 - Initialize wandb at the start of the main experiment function:
@@ -237,7 +239,7 @@ class ExperimentConfig:
     # Output
     output_dir: Path = field(default_factory=lambda: Path(__file__).parent)
     
-    # Logging
+    # Logging (wandb enabled by default)
     use_wandb: bool = True
     wandb_project: str = "continual-learning"
     wandb_entity: Optional[str] = None
@@ -348,7 +350,7 @@ def get_device() -> torch.device:
         return torch.device('cpu')
 ```
 3. **Progress Tracking**: Use tqdm for training loops, print key metrics periodically
-4. **Error Handling**: Handle wandb gracefully, don't let missing wandb break experiments
+4. **Wandb Logging**: Enabled by default; handle gracefully if wandb is not installed
 5. **Memory Management**: Close matplotlib figures, clear CUDA/MPS cache when appropriate:
 ```python
 if device.type == 'cuda':
