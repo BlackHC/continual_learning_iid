@@ -64,7 +64,7 @@ except ImportError:
 class ExperimentConfig:
     """Configuration for the BCE prototype functional regularization experiment."""
     # Training
-    epochs_per_task: int = 16
+    epochs_per_task: int = 2  # Testing if scaled BCE matches CE speed
     batch_size: int = 128
     lr: float = 0.01
     num_tasks: int = 5
@@ -295,7 +295,8 @@ def train_epoch_bce(model, dataloader, optimizer, device, num_classes=10):
         
         optimizer.zero_grad()
         logits = model(x)
-        loss = F.binary_cross_entropy_with_logits(logits, y_onehot)
+        # Scale by num_classes to match CE gradient magnitude (BCE averages over batch × classes)
+        loss = F.binary_cross_entropy_with_logits(logits, y_onehot) * num_classes
         loss.backward()
         optimizer.step()
         
@@ -349,7 +350,8 @@ def train_epoch_bce_with_functional_reg(
         
         optimizer.zero_grad()
         logits = model(x)
-        bce_loss = F.binary_cross_entropy_with_logits(logits, y_onehot)
+        # Scale by num_classes to match CE gradient magnitude (BCE averages over batch × classes)
+        bce_loss = F.binary_cross_entropy_with_logits(logits, y_onehot) * num_classes
         
         # Functional regularization loss
         reg_loss = torch.tensor(0.0, device=device)
@@ -374,9 +376,10 @@ def train_epoch_bce_with_functional_reg(
                 
                 # BCE loss for regularization
                 # Use BCE on probs (not logits) since we have prob targets
+                # Scale by num_classes to match training loss magnitude
                 bce_reg = F.binary_cross_entropy(
                     current_probs, target_probs, reduction='mean'
-                )
+                ) * num_classes
                 reg_loss = reg_loss + bce_reg
             
             reg_loss = effective_reg_weight * reg_loss

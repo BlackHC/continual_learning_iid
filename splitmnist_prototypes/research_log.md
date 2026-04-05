@@ -1,5 +1,67 @@
 # Split MNIST Prototypes Experiments - Research Log
 
+## 2026-01-12 - BCE Loss Scaling Fix: Matching CE Performance
+
+**File**: `prototype_bce_functional_reg_20260112.py`
+
+**Purpose**: Fix the BCE gradient magnitude mismatch that caused BCE to require ~8x more epochs than CE. Key insight from ChatGPT: `reduction="mean"` in BCE averages over batch × classes, making gradients ~C times smaller.
+
+**The Problem**:
+
+BCE with `reduction="mean"` averages over batch × classes (B×C), while CE averages only over batch (B). With 10 classes:
+- BCE gradients are ~10x smaller than CE gradients
+- This explained why BCE needed 8-16 epochs vs CE's 2 epochs
+
+Additionally, each sample contributes 10 loss terms (1 positive + 9 negatives), creating a strong negative-class dominance that pushes logits downward.
+
+**The Fix**:
+
+Scale BCE loss by number of classes:
+```python
+# Training loss
+bce_loss = F.binary_cross_entropy_with_logits(logits, y_onehot) * num_classes
+
+# Regularization loss (MUST also scale!)
+bce_reg = F.binary_cross_entropy(current_probs, target_probs, reduction='mean') * num_classes
+```
+
+**Critical**: Both training AND regularization losses must be scaled. Initially only scaling training loss made things worse (90.4% → 71.7%) because regularization became relatively weaker.
+
+**Results (2 epochs, mean ± std over 3 seeds)**:
+
+| Method | Single-head | Multi-head |
+|--------|-------------|------------|
+| BCE Baseline | 19.3 ± 0.1% | 97.1 ± 0.1% |
+| **BCE Proto-Reg (scaled)** | **90.4 ± 0.2%** | **98.2 ± 0.1%** |
+| Joint BCE | 95.5 ± 0.0% | 99.3 ± 0.0% |
+
+**Comparison: BCE Scaled vs Unscaled vs CE**:
+
+| Method | 2 epochs |
+|--------|----------|
+| CE Proto-Reg | 89.9 ± 0.1% |
+| **BCE Proto-Reg (scaled ×10)** | **90.4 ± 0.2%** |
+| BCE Proto-Reg (unscaled) | 62.2% |
+
+**Key Findings**:
+
+1. **Scaled BCE now matches CE at 2 epochs!** 90.4% vs 89.9% - virtually identical
+2. **The ~10x gradient difference fully explains the epoch gap**: BCE needed 16 epochs unscaled → 2 epochs scaled
+3. **Both losses must be scaled**: Scaling only training loss breaks the training-regularization balance
+4. **BCE slightly outperforms CE**: 90.4% vs 89.9% - possibly because BCE's independent class outputs provide more explicit regularization targets
+
+**Why This Matters**:
+
+- BCE-based continual learning is now computationally equivalent to CE
+- No fundamental disadvantage to using BCE for single-label classification
+- Opens door for BCE-based methods in multi-label and open-set scenarios without epoch penalty
+
+**Plots**:
+
+<img src="prototype_bce_functional_reg_20260112_results.png" alt="BCE scaled results at 2 epochs" style="max-width: 100%; height: auto;" />
+
+---
+
 ## 2026-01-12 - CE Prototype Regularization: Epochs Ablation
 
 **File**: `prototype_functional_reg_20260112.py`
@@ -58,9 +120,11 @@
 
 ---
 
-## 2026-01-12 - BCE Prototype Functional Regularization
+## 2026-01-12 - BCE Prototype Functional Regularization (Unscaled - Superseded)
 
 **File**: `prototype_bce_functional_reg_20260112.py`
+
+**Note**: This experiment used unscaled BCE loss, requiring 8-16x more epochs than CE. See "BCE Loss Scaling Fix" entry above for the corrected version that matches CE performance at 2 epochs.
 
 **Purpose**: Test whether BCE (Binary Cross-Entropy) loss with a modified regularization strategy can work for continual learning. The key idea: for functional regularization on prototype samples, use 0 as the target for classes that were *unseen* when the targets were captured.
 
