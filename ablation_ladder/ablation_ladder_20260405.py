@@ -7,16 +7,25 @@ isolating each decision's contribution.
 Ladder (each step adds one thing on top of the previous):
   Step 0: Baseline — Sequential CE + Adam (worst optimizer)         → ~19% SH, ~71% MH
   Step 1: + SGD instead of Adam (optimizer choice)                  → ~19% SH, ~97% MH
-  Step 2: + BCE Task-Only (only train current task outputs)         → ~59% SH
-  Step 3: + Prototype functional regularization (CE + KL-div)       → ~90% SH
-  Step 4: + BCE (scaled ×C) instead of CE                           → ~90.4% SH
+  Step 2: + BCE Task-Only, naive unscaled loss                      → ~58% SH
+  Step 3: + BCE loss scaling fix (×num_classes_in_loss)             → ~58% SH (same!)
+  Step 4: + Prototype functional regularization (BCE + KL-div)      → ~90% SH
   Step 5: + 4 epochs instead of 2                                   → ~91% SH
   Upper bound: Joint training on all tasks simultaneously           → ~95% SH
 
-Key insight from v1: CE Task-Only doesn't work (~19%) because softmax
-competition still pushes old class probabilities down even when gradients
-are masked. The original ~59% result was BCE Task-Only, where sigmoid
-outputs are truly independent.
+Key notes on this ladder:
+
+1. CE Task-Only doesn't work (~19%) because softmax competition still
+   pushes old class probabilities down even when gradients are masked.
+   The ~58% result requires BCE, where sigmoid outputs are truly independent.
+
+2. Step 3 (BCE scaling fix) is a "pitfall warning" step: the naive
+   `F.binary_cross_entropy_with_logits(..., reduction='mean')` averages
+   over batch × classes, making gradients num_classes-times smaller than
+   the CE equivalent. This is easy to miss and was a real bug in this
+   codebase. Its practical performance impact is small (~0pp here),
+   but the fix matters for correctness and for matching CE convergence
+   speed when num_classes is large.
 
 Each step is run with multiple seeds. Results are plotted as a bar chart
 showing the cumulative ladder of improvements.
@@ -237,8 +246,16 @@ def train_epoch_ce(model, loader, optimizer, device):
         optimizer.step()
 
 
-def train_epoch_bce_task_only(model, loader, optimizer, device, task_classes, num_classes=10):
-    """BCE but only compute loss on current task's class outputs (freeze old heads)."""
+def train_epoch_bce_task_only(model, loader, optimizer, device, task_classes,
+                              num_classes=10, scale_fix=False):
+    """BCE but only compute loss on current task's class outputs (freeze old heads).
+
+    If scale_fix=True, multiplies the loss by the number of classes actually in
+    the loss (len(task_classes)). This corrects the subtle bug where
+    `F.binary_cross_entropy_with_logits(reduction='mean')` averages over
+    batch × classes, making BCE gradients num_classes-times smaller than the
+    CE equivalent.
+    """
     model.train()
     for x, y in loader:
         x, y = x.to(device), y.to(device)
@@ -248,8 +265,9 @@ def train_epoch_bce_task_only(model, loader, optimizer, device, task_classes, nu
         # Only compute BCE on current task's outputs — old class logits get no gradient
         logits_masked = logits[:, task_classes]
         targets_masked = y_oh[:, task_classes]
-        # No scaling — matches original BCE Task-Only experiments
         loss = F.binary_cross_entropy_with_logits(logits_masked, targets_masked)
+        if scale_fix:
+            loss = loss * len(task_classes)
         loss.backward()
         optimizer.step()
 
@@ -386,7 +404,7 @@ def run_step1(tasks, device, seed):
     return eval_all(model, tasks, device)
 
 
-# --- Step 2: BCE Task-Only + SGD (output protection) ---
+# --- Step 2: BCE Task-Only + SGD, naive unscaled loss ---
 
 def run_step2(tasks, device, seed):
     model = SimpleMLP().to(device)
@@ -394,43 +412,21 @@ def run_step2(tasks, device, seed):
     for task in tasks:
         loader = DataLoader(task.train, batch_size=CFG.batch_size, shuffle=True)
         for _ in range(2):
-            train_epoch_bce_task_only(model, loader, optimizer, device, task.classes)
+            train_epoch_bce_task_only(
+                model, loader, optimizer, device, task.classes, scale_fix=False)
     return eval_all(model, tasks, device)
 
 
-# --- Step 3: CE + SGD + Prototype Reg (the big jump) ---
+# --- Step 3: BCE Task-Only + SGD, with BCE scaling fix ("pitfall warning") ---
 
 def run_step3(tasks, device, seed):
     model = SimpleMLP().to(device)
     optimizer = optim.SGD(model.parameters(), lr=0.01)
-    proto_store = PrototypeStore(CFG.n_components)
-    stored_samples, stored_probs = {}, {}
-    train_data_full = get_mnist(train=True)
-
-    for task_idx, task in enumerate(tasks):
+    for task in tasks:
         loader = DataLoader(task.train, batch_size=CFG.batch_size, shuffle=True)
         for _ in range(2):
-            if task_idx == 0 or not stored_probs:
-                train_epoch_ce(model, loader, optimizer, device)
-            else:
-                train_epoch_ce_with_proto_reg(
-                    model, loader, optimizer, device,
-                    proto_store, task.classes, stored_probs, stored_samples,
-                    samples_in_task=len(task.train))
-
-        # Store prototypes
-        for cid in task.classes:
-            proto_store.compute_and_store(cid, get_class_samples(train_data_full, cid))
-
-        # Capture probs on generated samples for all seen classes
-        for cid in proto_store.get_all_seen_classes():
-            gen = proto_store.generate_samples(cid, CFG.n_prototype_samples)
-            t = torch.tensor(gen, dtype=torch.float32).to(device)
-            stored_samples[cid] = t
-            model.eval()
-            with torch.no_grad():
-                stored_probs[cid] = F.softmax(model(t), dim=-1)
-
+            train_epoch_bce_task_only(
+                model, loader, optimizer, device, task.classes, scale_fix=True)
     return eval_all(model, tasks, device)
 
 
@@ -645,10 +641,10 @@ def main():
     steps = [
         ("Step 0: CE + Adam\n(worst baseline)", run_step0),
         ("Step 1: CE + SGD\n(optimizer fix)", run_step1),
-        ("Step 2: BCE Task-Only\n+ SGD", run_step2),
-        ("Step 3: CE + SGD\n+ Proto-Reg", run_step3),
-        ("Step 4: BCE (scaled)\n+ SGD + Proto-Reg", run_step4),
-        ("Step 5: BCE (scaled)\n+ SGD + Proto-Reg\n+ 4 epochs", run_step5),
+        ("Step 2: BCE Task-Only\n(naive unscaled)", run_step2),
+        ("Step 3: BCE Task-Only\n(scaled — bug fix)", run_step3),
+        ("Step 4: + BCE Proto-Reg\n(scaled)", run_step4),
+        ("Step 5: + 4 epochs", run_step5),
         ("Upper Bound:\nJoint Training", run_joint),
     ]
 
